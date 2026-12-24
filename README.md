@@ -1,4 +1,4 @@
-# Wazi Code 0.5.0 • Windows x64 preview
+# Wazi Code 0.5.1 • Windows x64 preview
 
 Created by **zyfex : Lfr studios**
 I build business automations and websites. [Visit Lfr studios](https://lfrstudio.pages.dev/)
@@ -9,13 +9,23 @@ Independent MIT-licensed desktop fork of [OpenCode Rune](https://github.com/anom
 
 See LOCAL-BUILD.txt for the local build launcher and wazi/START-HERE.txt for first use. The draft header, starter shelf and session tabs live in apps/desktop/src/wazi.rs and apps/desktop/src/shell/view. Browser navigation guards are in plugins/browser/mcp.js.
 
+## What changed in 0.5.1
+
+This release keeps both 0.5 features together: **Reset usage** in the free-limit panel and the optional **Egress router** in the sidebar footer and titlebar.
+
+- **Egress router route checks are resilient.** Routing is only turned on after a real route through the local WARP proxy is confirmed. The check runs in the app over the HTTP proxy first, then falls back to curl over HTTP and SOCKS5h. Verification keeps retrying while WARP settles, reconnects WARP once when it reports Connected but the route does not answer, and shows the concrete failure reason (timeouts, proxy handshake, HTTP status, `warp=off`) under the status instead of only `— · warp=—`.
+- **Engine isolation.** The bundled OpenCode engine now keeps its service registration, settings and database under the app profile's `engine/` folder, so Wazi never adopts a separately running CLI service and Reset usage can clear the right sign-in. The Egress router clears saved free-tier rows from that isolated engine database and the legacy OpenCode location, always backing up what it removes.
+- **Rotate IP uses the same probe.** Manual and automatic rotation wait for a new address with the multi-transport probe and report why an address could not be confirmed.
+
 ## Run or customize
 
 Extract the portable ZIP completely and run **Wazi Code.exe**. Use a trusted project. Select a model before sending. The picker filters the OpenCode catalog for reported zero prices and hides OpenCode Go. Rates can change. Existing sessions and separately connected providers such as Anthropic and OpenAI can cost money. The filter is not a spending cap. Quota errors require a manual decision.
 
 Choose **Task guides** in a new draft. A profile stays active for this window. A skill applies to one normal prompt. Both send extra text to the selected provider. Standard with no skill sends your original text alone. To edit preferences without a build, change Wazi.profile.md beside the running executable, save in UTF-8 under 16 KiB and select Every message and Load my instructions. Keep credentials out of this file.
 
-The sidebar footer's **Egress router** optionally routes the bundled engine through Cloudflare WARP's local proxy (`127.0.0.1:40000`, set via the service environment in `shell_env.rs`). It can install WARP from Cloudflare's official MSI (signature-verified, elevated install), rotate the WARP registration until the egress address actually changes, and — with Auto-rotate on — do that automatically when the free-tier limit panel would appear, then restart the bundled engine. Attempts are capped with backoff and a 10-minute cooldown; organization-managed registrations are never rotated. After a confirmed address change, Wazi also clears only the saved free sign-in (the `opencode` credential/account rows in the engine database and the legacy `auth.json` entry; other providers are kept and the removed rows are backed up under `%APPDATA%\wazi-code\backups\`) before restarting the engine, so the fresh address is not tied to the old free identity. See `apps/desktop/src/wazi_router.rs`.
+When the free-message limit replaces the composer, press **Reset usage** beside **Connect**. Wazi Code closes, opens a console, rotates the Cloudflare WARP address, clears stored sign-in and checks free usage on the new address with the bundled CLI. Still limited? The console keeps rotating and checking. Once free usage works, Wazi Code reopens and sends `continue` in the same chat. Cloudflare WARP is required; the console can install it. If WARP is in local proxy mode on port 40000, Wazi Code reopens through that local proxy.
+
+The **Egress router** in the sidebar footer (or the compact **Egress** button in the titlebar) is the in-app alternative for routing the bundled engine's AI traffic through Cloudflare WARP's local proxy (`127.0.0.1:40000`), without closing Wazi. It can install WARP from Cloudflare's official MSI (signature-verified, elevated install), turn routing on only after the route through the local proxy is confirmed, rotate the WARP registration until the egress address actually changes, and — with Auto-rotate on — do that automatically when the free-limit panel would appear, then restart the bundled engine. Failed automatic attempts back off up to 10 minutes; organization-managed registrations are never rotated. If WARP reports Connected but traffic does not pass through the proxy, Wazi reconnects WARP once and shows the probe reason if it still fails. After a confirmed address change, Wazi clears only the saved free sign-in (`opencode` rows in the isolated engine database and legacy `auth.json`; other providers are kept and removed rows are backed up under `%APPDATA%\wazi-code\backups\`) before restarting the engine. See `apps/desktop/src/wazi_router.rs` and `apps/desktop/src/wazi_router/worker.rs`.
 
 ## What changed in 0.4
 
@@ -36,7 +46,9 @@ The Playground is reserved for explicit developer launches. The app now offers e
 | Change | File |
 | --- | --- |
 | Library, prompt assembly, profile loader, lower-left footer, draft header and starter shelf | apps/desktop/src/wazi.rs |
-| Egress router: WARP install/rotate, engine proxy env, engine restart | apps/desktop/src/wazi_router.rs; sidecar `shell_env.rs` applies `apply_env`; `restart_service` in sidecar `mod.rs` |
+| Reset usage: WARP rotation, auth clearing, free-usage probe and auto-continue | apps/desktop/src/usage_reset.rs; button in session/composer/free_limit.rs |
+| Egress router: WARP install/rotate, route probe, engine proxy env, engine restart | apps/desktop/src/wazi_router.rs and wazi_router/{worker,native}.rs; sidecar `shell_env.rs` applies `apply_env`; `restart_service` in sidecar `mod.rs` |
+| Isolated engine folders (`engine/config`, `engine/data`, `engine/state`) | apps/desktop/src/workspace/system/dirs.rs; sidecar `shell_env.rs` and `cli.rs` |
 | Built-in text and skill licenses | wazi/skills/ |
 | Side rail, shortcut strip, new session | apps/desktop/src/shell/view/sidebar.rs and draft.rs |
 | Color tokens | apps/desktop/assets/theme.json |

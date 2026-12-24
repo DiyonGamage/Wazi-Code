@@ -560,3 +560,36 @@ fn find_official_app_cli() -> Option<PathBuf> {
     }
     candidates.into_iter().find(|p| p.is_file())
 }
+
+/// A real OpenCode CLI executable for the Reset usage free-usage probe: the resolved bundled
+/// binary, the bundled binary beside the app, or the newest stage under `<data>/cli/<stage>/`.
+pub(crate) fn probe_binary() -> Option<PathBuf> {
+    if let Some(lock) = CLI_STATE.get()
+        && let Ok(state) = lock.lock()
+        && let ResolveState::Resolved(cli) = &*state
+        && cli.bundled
+        && cli.command.len() == 1
+    {
+        let path = PathBuf::from(&cli.command[0]);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(bundled) = find_bundled_cli(false) {
+        return Some(bundled);
+    }
+    let root = crate::dirs::data()?.join("cli");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let candidate = entry.path().join(executable_name());
+        let Ok(meta) = std::fs::metadata(&candidate) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(prev, _)| modified > *prev) {
+            best = Some((modified, candidate));
+        }
+    }
+    best.map(|(_, path)| path)
+}

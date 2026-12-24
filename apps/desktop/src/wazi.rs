@@ -620,7 +620,11 @@ pub(crate) fn utility(s: &App, p: &Pal) -> Option<El> {
                 .on_press(|s: &mut App, tx: &mut Tx| {
                     let started = std::env::current_exe().ok().and_then(|exe| {
                         let dir = exe.parent()?;
-                        std::process::Command::new(dir.join("Wazi Connect.exe"))
+                        let mut connect = std::process::Command::new(dir.join("Wazi Connect.exe"));
+                        for key in crate::dirs::ENGINE_OVERRIDES {
+                            connect.env_remove(key);
+                        }
+                        connect.envs(crate::dirs::engine_env()?)
                             .current_dir(dir)
                             .arg("manage")
                             .spawn()

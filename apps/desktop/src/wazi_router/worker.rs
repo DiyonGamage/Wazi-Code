@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -10,6 +10,9 @@ use super::{Job, Msg, Outcome, Report, load_prefs};
 
 const GA_URL: &str = "https://downloads.cloudflareclient.com/v1/download/windows/ga";
 const MSI_NAME: &str = "wazi-cloudflare-warp.msi";
+const TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
+/// Longest single transport may take during one route probe round.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -168,28 +171,261 @@ fn curl_program() -> &'static str {
     if cfg!(windows) { "curl.exe" } else { "curl" }
 }
 
-fn egress(port: u16) -> (String, String) {
-    let proxy = format!("socks5h://127.0.0.1:{port}");
-    let (code, stdout, _) = run_full(
-        curl_program(),
-        &["-sS", "--max-time", "12", "-x", &proxy, "https://www.cloudflare.com/cdn-cgi/trace"],
-    );
-    if code != Some(0) {
-        return (String::new(), String::new());
+/// A complete trace reply: the address Cloudflare saw and its WARP verdict (`on`, `off`, `plus`, …).
+#[derive(Clone, Debug, Default)]
+struct Trace {
+    ip: String,
+    warp: String,
+}
+
+impl Trace {
+    fn is_warp(&self) -> bool {
+        trace_ok(&self.ip, &self.warp)
     }
+}
+
+fn trace_ok(ip: &str, warp: &str) -> bool {
+    !ip.is_empty() && !warp.is_empty() && !warp.eq_ignore_ascii_case("off")
+}
+
+fn parse_trace(body: &str) -> (String, String) {
     let mut ip = String::new();
     let mut warp = String::new();
-    for line in stdout.lines() {
-        if let Some(v) = line.strip_prefix("ip=") {
-            ip = v.trim().to_owned();
-        } else if let Some(v) = line.strip_prefix("warp=") {
-            warp = v.trim().to_owned();
+    for line in body.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("ip=") {
+            ip = value.trim().to_owned();
+        } else if let Some(value) = line.strip_prefix("warp=") {
+            warp = value.trim().to_owned();
         }
     }
     (ip, warp)
 }
 
-fn collect_report(cli: Option<&Path>, fallback_port: u16) -> Report {
+fn brief(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= 180 {
+        joined
+    } else {
+        format!("{}…", joined.chars().take(177).collect::<String>())
+    }
+}
+
+fn sentence(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.ends_with(['.', '!', '?', ')']) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.")
+    }
+}
+
+/// First choice: probe through the local WARP proxy in-process with ureq. This works even when
+/// `curl.exe` is missing or when inherited proxy variables point somewhere else.
+fn probe_ureq(port: u16, timeout: Duration) -> Result<Trace, String> {
+    let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{port}"))
+        .map_err(|err| format!("invalid local proxy address: {}", brief(&err.to_string())))?;
+    let config = net_trust::agent_config()
+        .proxy(Some(proxy))
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0);
+    let agent = net_trust::build_agent(config.build());
+    let mut response = agent
+        .get(TRACE_URL)
+        .header("Accept", "text/plain")
+        .header("User-Agent", "wazi-egress-probe")
+        .call()
+        .map_err(|err| brief(&err.to_string()))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_string()
+        .map_err(|err| format!("reading reply: {}", brief(&err.to_string())))?;
+    let (ip, warp) = parse_trace(&body);
+    if ip.is_empty() || warp.is_empty() {
+        return Err("trace reply was incomplete".into());
+    }
+    Ok(Trace { ip, warp })
+}
+
+fn curl_reason(code: Option<i32>) -> String {
+    match code {
+        Some(28) => "timed out".into(),
+        Some(7) => "could not connect to the proxy".into(),
+        Some(5) => "the proxy address could not be resolved".into(),
+        Some(97) => "the proxy handshake failed".into(),
+        Some(56) => "the connection was reset while receiving".into(),
+        Some(35) => "the TLS handshake failed".into(),
+        Some(60) => "the TLS certificate was rejected".into(),
+        Some(code) => format!("exited with code {code}"),
+        None => "could not be started or was terminated".into(),
+    }
+}
+
+fn with_stderr(reason: String, stderr: &str) -> String {
+    let detail = brief(stderr);
+    if detail.is_empty() {
+        reason
+    } else {
+        format!("{reason}: {detail}")
+    }
+}
+
+/// Fallback probe through curl, with every inherited proxy variable removed so only `-x` is used.
+fn probe_curl(port: u16, scheme: &str, timeout: Duration) -> Result<Trace, String> {
+    let proxy = format!("{scheme}://127.0.0.1:{port}");
+    let secs = timeout.as_secs_f64().ceil().clamp(1.0, 30.0) as u64;
+    let max_time = secs.to_string();
+    let connect_timeout = secs.min(4).to_string();
+    let mut command = hidden_command(curl_program());
+    for key in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        command.env_remove(key);
+    }
+    let output = command
+        .args([
+            "-sS",
+            "--max-time",
+            max_time.as_str(),
+            "--connect-timeout",
+            connect_timeout.as_str(),
+            "--noproxy",
+            "",
+            "-x",
+            proxy.as_str(),
+            "-H",
+            "User-Agent: wazi-egress-probe",
+            "-w",
+            "\n__wazi_http=%{http_code}__",
+            TRACE_URL,
+        ])
+        .output()
+        .map_err(|err| format!("could not start {}: {}", curl_program(), brief(&err.to_string())))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.code() != Some(0) {
+        return Err(with_stderr(curl_reason(output.status.code()), &stderr));
+    }
+    let marker = "__wazi_http=";
+    let (body, http_code) = match stdout.rfind(marker) {
+        Some(index) => {
+            let code = stdout[index + marker.len()..]
+                .trim()
+                .trim_end_matches("__")
+                .to_owned();
+            (&stdout[..index], code)
+        }
+        None => (stdout.as_str(), String::new()),
+    };
+    if http_code.is_empty() {
+        return Err("the reply had no HTTP status".into());
+    }
+    if http_code != "200" {
+        return Err(format!("HTTP {http_code}"));
+    }
+    let (ip, warp) = parse_trace(body);
+    if ip.is_empty() || warp.is_empty() {
+        return Err("trace reply was incomplete".into());
+    }
+    Ok(Trace { ip, warp })
+}
+
+fn attempt_timeout(deadline: Instant, max_each: Duration) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_millis(250) {
+        return None;
+    }
+    Some(remaining.min(max_each))
+}
+
+/// One route probe round: the built-in HTTP client first, then curl over HTTP and SOCKS5h. Returns
+/// the first complete Cloudflare trace, or a combined reason naming what each transport saw.
+fn probe_route(port: u16, deadline: Instant, max_each: Duration) -> Result<Trace, String> {
+    let mut failures: Vec<String> = Vec::new();
+    if let Some(timeout) = attempt_timeout(deadline, max_each) {
+        match probe_ureq(port, timeout) {
+            Ok(trace) => return Ok(trace),
+            Err(err) => failures.push(format!("built-in HTTP client: {err}")),
+        }
+    }
+    if let Some(timeout) = attempt_timeout(deadline, max_each) {
+        match probe_curl(port, "http", timeout) {
+            Ok(trace) => return Ok(trace),
+            Err(err) => failures.push(format!("curl over HTTP proxy: {err}")),
+        }
+    }
+    if let Some(timeout) = attempt_timeout(deadline, max_each) {
+        match probe_curl(port, "socks5h", timeout) {
+            Ok(trace) => return Ok(trace),
+            Err(err) => failures.push(format!("curl over SOCKS5 proxy: {err}")),
+        }
+    }
+    if failures.is_empty() {
+        Err("the route probe ran out of time".into())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+struct Verdict {
+    trace: Trace,
+    detail: String,
+}
+
+impl Verdict {
+    fn route_ok(&self) -> bool {
+        self.trace.is_warp()
+    }
+}
+
+/// Keeps probing until the route is confirmed through WARP or the budget runs out, so a WARP
+/// client that has just connected but has not finished setting up its tunnel gets time to settle.
+fn verify_route(port: u16, budget: Duration, max_each: Duration) -> Verdict {
+    let deadline = Instant::now() + budget;
+    let mut trace = Trace::default();
+    let mut detail;
+    loop {
+        match probe_route(port, deadline, max_each) {
+            Ok(found) => {
+                if found.is_warp() {
+                    return Verdict {
+                        trace: found,
+                        detail: String::new(),
+                    };
+                }
+                detail = format!(
+                    "Traffic reached 127.0.0.1:{port} but not Cloudflare WARP (warp={}).",
+                    if found.warp.is_empty() { "missing" } else { &found.warp }
+                );
+                trace = found;
+            }
+            Err(err) => detail = sentence(&err),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = (deadline - now).min(Duration::from_millis(900));
+        sleep_ms(wait.as_millis() as u64);
+    }
+    Verdict { trace, detail }
+}
+
+fn base_report(cli: Option<&Path>, fallback_port: u16) -> Report {
     let mut report = Report { port: fallback_port, ..Report::default() };
     let Some(cli) = cli else { return report };
     report.cli = Some(cli.to_string_lossy().into_owned());
@@ -220,10 +456,49 @@ fn collect_report(cli: Option<&Path>, fallback_port: u16) -> Report {
     }
     report.connected = warp_connected(cli);
     report.managed = warp_managed(cli) == Some(true);
-    if report.mode.starts_with("Proxy") {
-        let (ip, warp) = egress(report.port);
-        report.ip = ip;
-        report.warp = warp;
+    report
+}
+
+fn probe_report(report: &mut Report) {
+    if !report.mode.starts_with("Proxy") {
+        if report.connected {
+            report.detail =
+                "WARP is connected but not in local proxy mode, so there is no local proxy to route through."
+                    .into();
+        }
+        return;
+    }
+    if !report.connected {
+        report.detail = format!(
+            "WARP is not connected, so 127.0.0.1:{} is not carrying traffic.",
+            report.port
+        );
+        return;
+    }
+    match probe_route(
+        report.port,
+        Instant::now() + Duration::from_secs(6),
+        Duration::from_secs(3),
+    ) {
+        Ok(trace) => {
+            report.ip = trace.ip;
+            report.warp = trace.warp;
+            if !trace_ok(&report.ip, &report.warp) {
+                report.detail = format!(
+                    "Traffic passed through 127.0.0.1:{} but not through Cloudflare WARP (warp={}).",
+                    report.port,
+                    if report.warp.is_empty() { "missing" } else { &report.warp }
+                );
+            }
+        }
+        Err(err) => report.detail = sentence(&err),
+    }
+}
+
+fn collect_report(cli: Option<&Path>, fallback_port: u16) -> Report {
+    let mut report = base_report(cli, fallback_port);
+    if report.cli.is_some() {
+        probe_report(&mut report);
     }
     report
 }
@@ -285,25 +560,27 @@ fn home_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
 }
 
-fn engine_data_dir() -> Option<PathBuf> {
+/// Engine data directories to clear: the isolated engine data dir first, then the legacy
+/// non-isolated OpenCode data locations used before engine isolation.
+fn engine_data_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !dirs.iter().any(|known| known == &path) {
+            dirs.push(path);
+        }
+    };
+    if let Some(root) = crate::dirs::engine_root() {
+        push(root.join("data").join("opencode"));
+    }
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("opencode"));
+            push(PathBuf::from(xdg).join("opencode"));
         }
     }
-    home_dir().map(|h| h.join(".local").join("share").join("opencode"))
-}
-
-fn engine_db_path() -> Option<PathBuf> {
-    let data = engine_data_dir()?;
-    if let Ok(db) = std::env::var("OPENCODE_DB") {
-        if db.is_empty() || db == ":memory:" {
-            return None;
-        }
-        let path = PathBuf::from(&db);
-        return Some(if path.is_absolute() { path } else { data.join(path) });
+    if let Some(home) = home_dir() {
+        push(home.join(".local").join("share").join("opencode"));
     }
-    Some(data.join("opencode.db"))
+    dirs
 }
 
 fn sqlite_value(value: rusqlite::types::Value) -> serde_json::Value {
@@ -355,107 +632,142 @@ fn exec_or_zero(conn: &rusqlite::Connection, sql: &str) -> Result<usize, String>
     }
 }
 
-/// Clears only the saved free-tier identity: the `opencode` entry in the legacy
-/// auth file and the matching credential/account rows in the engine database.
-/// Other providers' credentials are kept. Affected rows are backed up first
+/// Removes the `opencode` entry from one `auth.json`, keeping every other provider's entry and
+/// writing a `.wazi-backup` copy beside it first.
+fn purge_auth_file(path: &Path) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read the saved sign-in at {}: {e}", path.display()))?;
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(false);
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(false);
+    };
+    if obj.remove("opencode").is_none() {
+        return Ok(false);
+    }
+    let backup = path.with_extension("json.wazi-backup");
+    std::fs::write(&backup, &text)
+        .map_err(|e| format!("could not back up the saved sign-in at {}: {e}", path.display()))?;
+    std::fs::write(path, serde_json::to_string(&value).unwrap_or_default())
+        .map_err(|e| format!("could not update the saved sign-in at {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// Clears the saved free-tier credential/account rows from one engine database, backing up the
+/// affected rows under `%APPDATA%\wazi-code\backups\` first. Other providers' rows are kept.
+fn purge_identity_db(db_path: &Path, index: usize) -> Result<bool, String> {
+    if !db_path.is_file() {
+        return Ok(false);
+    }
+    let mut conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| format!("could not open the engine database at {}: {e}", db_path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("could not set the database timeout: {e}"))?;
+
+    let credential = dump_or_empty(
+        &conn,
+        "SELECT id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated \
+         FROM credential WHERE integration_id = 'opencode'",
+        &["id", "integration_id", "label", "value", "connector_id", "method_id", "active", "time_created", "time_updated"],
+    )?;
+    let account = dump_or_empty(
+        &conn,
+        "SELECT id, email, url, access_token, refresh_token, token_expiry, time_created, time_updated \
+         FROM account WHERE url LIKE '%opencode.ai%'",
+        &["id", "email", "url", "access_token", "refresh_token", "token_expiry", "time_created", "time_updated"],
+    )?;
+    let control_account = dump_or_empty(
+        &conn,
+        "SELECT email, url, access_token, refresh_token, token_expiry, active, time_created, time_updated \
+         FROM control_account WHERE url LIKE '%opencode.ai%'",
+        &["email", "url", "access_token", "refresh_token", "token_expiry", "active", "time_created", "time_updated"],
+    )?;
+
+    if credential.is_empty() && account.is_empty() && control_account.is_empty() {
+        return Ok(false);
+    }
+
+    if let Some(prefs) = super::prefs_path()
+        && let Some(dir) = prefs.parent()
+    {
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups)
+            .map_err(|e| format!("could not create the backup folder: {e}"))?;
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = serde_json::json!({
+            "credential": credential,
+            "account": account,
+            "control_account": control_account,
+        });
+        let name = if index == 0 {
+            format!("free-identity-{secs}.json")
+        } else {
+            format!("free-identity-{secs}-{index}.json")
+        };
+        std::fs::write(
+            backups.join(name),
+            serde_json::to_string(&backup).unwrap_or_default(),
+        )
+        .map_err(|e| format!("could not back up the saved free sign-in: {e}"))?;
+    }
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("could not start clearing the saved free sign-in: {e}"))?;
+    exec_or_zero(&tx, "DELETE FROM credential WHERE integration_id = 'opencode'")?;
+    let accounts = exec_or_zero(&tx, "DELETE FROM account WHERE url LIKE '%opencode.ai%'")?;
+    let controls = exec_or_zero(
+        &tx,
+        "DELETE FROM control_account WHERE url LIKE '%opencode.ai%'",
+    )?;
+    if accounts > 0 || controls > 0 {
+        let _ = exec_or_zero(
+            &tx,
+            "UPDATE account_state SET active_account_id = NULL, active_org_id = NULL",
+        );
+    }
+    tx.commit()
+        .map_err(|e| format!("could not finish clearing the saved free sign-in: {e}"))?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(true)
+}
+
+/// Clears only the saved free-tier identity: the `opencode` entry in the engine's `auth.json`
+/// (and the legacy non-isolated copy) and the matching credential/account rows in the engine
+/// database. Other providers' credentials are kept. Affected rows are backed up first
 /// under `%APPDATA%\wazi-code\backups\`. Returns true when anything was removed.
 fn purge_free_identity() -> Result<bool, String> {
     let mut removed = false;
-
-    if let Some(path) = engine_data_dir().map(|d| d.join("auth.json"))
-        && path.is_file()
-    {
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("could not read the legacy auth file: {e}"))?;
-        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Some(obj) = value.as_object_mut()
-            && obj.remove("opencode").is_some()
-        {
-            let backup = path.with_extension("json.wazi-backup");
-            std::fs::write(&backup, &text)
-                .map_err(|e| format!("could not back up the legacy auth file: {e}"))?;
-            std::fs::write(&path, serde_json::to_string(&value).unwrap_or_default())
-                .map_err(|e| format!("could not update the legacy auth file: {e}"))?;
-            removed = true;
+    let mut failures: Vec<String> = Vec::new();
+    for (index, dir) in engine_data_dirs().into_iter().enumerate() {
+        match purge_auth_file(&dir.join("auth.json")) {
+            Ok(true) => removed = true,
+            Ok(false) => {}
+            Err(err) => failures.push(err),
+        }
+        match purge_identity_db(&dir.join("opencode.db"), index) {
+            Ok(true) => removed = true,
+            Ok(false) => {}
+            Err(err) => failures.push(err),
         }
     }
-
-    if let Some(db_path) = engine_db_path()
-        && db_path.is_file()
-    {
-        let mut conn = rusqlite::Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .map_err(|e| format!("could not open the engine database: {e}"))?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|e| format!("could not set the database timeout: {e}"))?;
-
-        let credential = dump_or_empty(
-            &conn,
-            "SELECT id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated \
-             FROM credential WHERE integration_id = 'opencode'",
-            &["id", "integration_id", "label", "value", "connector_id", "method_id", "active", "time_created", "time_updated"],
-        )?;
-        let account = dump_or_empty(
-            &conn,
-            "SELECT id, email, url, access_token, refresh_token, token_expiry, time_created, time_updated \
-             FROM account WHERE url LIKE '%opencode.ai%'",
-            &["id", "email", "url", "access_token", "refresh_token", "token_expiry", "time_created", "time_updated"],
-        )?;
-        let control_account = dump_or_empty(
-            &conn,
-            "SELECT email, url, access_token, refresh_token, token_expiry, active, time_created, time_updated \
-             FROM control_account WHERE url LIKE '%opencode.ai%'",
-            &["email", "url", "access_token", "refresh_token", "token_expiry", "active", "time_created", "time_updated"],
-        )?;
-
-        if !credential.is_empty() || !account.is_empty() || !control_account.is_empty() {
-            if let Some(prefs) = super::prefs_path()
-                && let Some(dir) = prefs.parent()
-            {
-                let backups = dir.join("backups");
-                std::fs::create_dir_all(&backups)
-                    .map_err(|e| format!("could not create the backup folder: {e}"))?;
-                let secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let backup = serde_json::json!({
-                    "credential": credential,
-                    "account": account,
-                    "control_account": control_account,
-                });
-                std::fs::write(
-                    backups.join(format!("free-identity-{secs}.json")),
-                    serde_json::to_string(&backup).unwrap_or_default(),
-                )
-                .map_err(|e| format!("could not back up the saved free sign-in: {e}"))?;
-            }
-
-            let tx = conn
-                .transaction()
-                .map_err(|e| format!("could not start clearing the saved free sign-in: {e}"))?;
-            exec_or_zero(&tx, "DELETE FROM credential WHERE integration_id = 'opencode'")?;
-            let accounts = exec_or_zero(&tx, "DELETE FROM account WHERE url LIKE '%opencode.ai%'")?;
-            let controls = exec_or_zero(
-                &tx,
-                "DELETE FROM control_account WHERE url LIKE '%opencode.ai%'",
-            )?;
-            if accounts > 0 || controls > 0 {
-                let _ = exec_or_zero(
-                    &tx,
-                    "UPDATE account_state SET active_account_id = NULL, active_org_id = NULL",
-                );
-            }
-            tx.commit()
-                .map_err(|e| format!("could not finish clearing the saved free sign-in: {e}"))?;
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            removed = true;
-        }
+    if removed {
+        Ok(true)
+    } else if let Some(err) = failures.into_iter().next() {
+        Err(err)
+    } else {
+        Ok(false)
     }
-
-    Ok(removed)
 }
 
 fn job_status(step: &dyn Fn(Msg)) -> Outcome {
@@ -510,7 +822,11 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             enable_routing: false,
         };
     }
-    let before = egress(port).0;
+    let before = match probe_route(port, Instant::now() + Duration::from_secs(8), Duration::from_secs(3)) {
+        Ok(trace) if trace.is_warp() => trace.ip,
+        Ok(_) => String::new(),
+        Err(_) => String::new(),
+    };
     let mut refusals = 0u32;
     let mut same_ip = 0u32;
     let mut failure = "Every new address was still unavailable.".to_owned();
@@ -541,7 +857,7 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             continue;
         }
         refusals = 0;
-        if let Err(err) = configure_proxy(&cli, port) {
+        if configure_proxy(&cli, port).is_err() {
             // The daemon can briefly reject settings right after a new registration; give it one
             // short retry before abandoning this attempt.
             sleep_ms(1_200);
@@ -562,17 +878,35 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
         }
         step_text(step, "Waiting for the new address…");
         let mut new_ip = String::new();
-        for _ in 0..36 {
-            let (ip, warp_on) = egress(port);
-            if !ip.is_empty() && !warp_on.is_empty() && warp_on != "off" && ip != before {
-                new_ip = ip;
+        let mut last_route = String::from("Cloudflare WARP did not report a new address in time");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match probe_route(port, deadline, Duration::from_secs(4)) {
+                Ok(trace) if trace.is_warp() && trace.ip != before => {
+                    new_ip = trace.ip;
+                    break;
+                }
+                Ok(trace) if trace.is_warp() => {
+                    last_route = format!("the address stayed {}", trace.ip);
+                }
+                Ok(trace) => {
+                    last_route = format!(
+                        "traffic reached the internet without WARP (warp={})",
+                        if trace.warp.is_empty() { "missing" } else { &trace.warp }
+                    );
+                }
+                Err(err) => last_route = err,
+            }
+            let now = Instant::now();
+            if now >= deadline {
                 break;
             }
-            sleep_ms(700);
+            let wait = (deadline - now).min(Duration::from_millis(800));
+            sleep_ms(wait.as_millis() as u64);
         }
         if new_ip.is_empty() {
             same_ip += 1;
-            failure = "WARP connected, but the address did not change.".into();
+            failure = format!("WARP connected, but the new address could not be confirmed: {last_route}.");
             step_text(step, "The address did not change.");
             if same_ip >= 2 {
                 break;
@@ -608,6 +942,25 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
     }
 }
 
+fn enable_failed(cli: &Path, port: u16, reason: &str, verdict: Option<&Verdict>) -> Outcome {
+    let mut report = base_report(Some(cli), port);
+    match verdict {
+        Some(verdict) => {
+            report.ip = verdict.trace.ip.clone();
+            report.warp = verdict.trace.warp.clone();
+            report.detail = verdict.detail.clone();
+        }
+        None => report.detail = sentence(reason),
+    }
+    Outcome {
+        ok: false,
+        summary: format!("Routing was not turned on. {}", sentence(reason)),
+        report: Some(report),
+        restart_engine: false,
+        enable_routing: false,
+    }
+}
+
 fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
     let port = load_prefs().port;
     let Some(cli) = resolve_cli() else {
@@ -621,41 +974,60 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
     };
     step_text(step, "Preparing the Cloudflare WARP local proxy…");
     if let Err(err) = ensure_proxy(&cli, port) {
-        return Outcome {
-            ok: false,
-            summary: format!("Routing was not turned on. {err}"),
-            report: Some(collect_report(Some(&cli), port)),
-            restart_engine: false,
-            enable_routing: false,
-        };
+        return enable_failed(&cli, port, &err, None);
     }
     step_text(step, "Checking the route through Cloudflare WARP…");
-    let mut verified = false;
-    for _ in 0..8 {
-        let (ip, warp) = egress(port);
-        if !ip.is_empty() && !warp.is_empty() && warp != "off" {
-            verified = true;
-            break;
+    let mut verdict = verify_route(port, Duration::from_secs(22), PROBE_TIMEOUT);
+    if !verdict.route_ok() && warp_connected(&cli) {
+        // WARP says connected but nothing answers through its local proxy. A fresh WARP session
+        // usually brings the tunnel back, so reconnect once before giving up.
+        step_text(step, "WARP is connected, but the route did not answer yet. Reconnecting WARP once…");
+        let _ = warp(&cli, &["disconnect"]);
+        sleep_ms(1_200);
+        match ensure_proxy(&cli, port) {
+            Ok(()) => {
+                step_text(step, "Checking the route again after reconnecting…");
+                verdict = verify_route(port, Duration::from_secs(30), PROBE_TIMEOUT);
+            }
+            Err(err) => return enable_failed(&cli, port, &err, Some(&verdict)),
         }
-        sleep_ms(500);
     }
-    if !verified {
+    if verdict.route_ok() {
+        let mut report = base_report(Some(&cli), port);
+        report.ip = verdict.trace.ip.clone();
+        report.warp = verdict.trace.warp.clone();
         return Outcome {
-            ok: false,
-            summary: format!(
-                "Routing was not turned on. Cloudflare WARP connected, but traffic did not pass through 127.0.0.1:{port}."
-            ),
-            report: Some(collect_report(Some(&cli), port)),
-            restart_engine: false,
-            enable_routing: false,
+            ok: true,
+            summary: format!("Routing on. Cloudflare WARP proxy is connected on 127.0.0.1:{port}."),
+            report: Some(report),
+            restart_engine: true,
+            enable_routing: true,
         };
     }
+    let head = if warp_connected(&cli) {
+        format!(
+            "Routing was not turned on. Cloudflare WARP connected, but traffic did not pass through 127.0.0.1:{port}."
+        )
+    } else {
+        format!(
+            "Routing was not turned on. Cloudflare WARP lost its connection before traffic passed through 127.0.0.1:{port}."
+        )
+    };
+    let summary = if verdict.detail.is_empty() {
+        head
+    } else {
+        format!("{head} {}", sentence(&verdict.detail))
+    };
+    let mut report = base_report(Some(&cli), port);
+    report.ip = verdict.trace.ip.clone();
+    report.warp = verdict.trace.warp.clone();
+    report.detail = verdict.detail.clone();
     Outcome {
-        ok: true,
-        summary: format!("Routing on. Cloudflare WARP proxy is connected on 127.0.0.1:{port}."),
-        report: Some(collect_report(Some(&cli), port)),
-        restart_engine: true,
-        enable_routing: true,
+        ok: false,
+        summary,
+        report: Some(report),
+        restart_engine: false,
+        enable_routing: false,
     }
 }
 
@@ -783,5 +1155,36 @@ fn job_install(_step: &dyn Fn(Msg)) -> Outcome {
         report: Some(collect_report(resolve_cli().as_deref(), load_prefs().port)),
         restart_engine: false,
         enable_routing: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{brief, parse_trace, sentence, trace_ok};
+
+    #[test]
+    fn parses_cloudflare_trace_lines() {
+        let (ip, warp) = parse_trace("fl=21f1\nh=www.cloudflare.com\nip=203.0.113.9\nts=1\nwarp=on\n");
+        assert_eq!(ip, "203.0.113.9");
+        assert_eq!(warp, "on");
+        assert!(trace_ok(&ip, &warp));
+    }
+
+    #[test]
+    fn rejects_missing_or_bypassed_warp() {
+        let (ip, warp) = parse_trace("ip=198.51.100.2\nwarp=off\n");
+        assert_eq!(ip, "198.51.100.2");
+        assert_eq!(warp, "off");
+        assert!(!trace_ok(&ip, &warp));
+        assert!(!trace_ok("198.51.100.2", ""));
+        assert!(!trace_ok("", "on"));
+    }
+
+    #[test]
+    fn collapses_long_probe_details() {
+        assert_eq!(brief("  a\n b\tc "), "a b c");
+        assert!(brief(&"x".repeat(400)).chars().count() <= 180);
+        assert_eq!(sentence("timed out"), "timed out.");
+        assert_eq!(sentence("HTTP 502 (bad gateway)."), "HTTP 502 (bad gateway).");
     }
 }

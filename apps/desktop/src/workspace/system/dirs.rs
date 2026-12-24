@@ -76,6 +76,26 @@ pub fn data() -> Option<PathBuf> {
     Some(app()?.data().to_owned())
 }
 
+/// Wazi owns a separate OpenCode service. Keep its registration, settings and
+/// database together so a desktop restart cannot adopt the user's CLI service.
+pub(crate) fn engine_root() -> Option<PathBuf> {
+    Some(data()?.join("engine"))
+}
+
+pub(crate) fn engine_env() -> Option<[(&'static str, PathBuf); 4]> {
+    let root = engine_root()?;
+    Some([
+        ("XDG_CONFIG_HOME", root.join("config")),
+        ("XDG_STATE_HOME", root.join("state")),
+        ("XDG_DATA_HOME", root.join("data")),
+        ("XDG_CACHE_HOME", cache()?.join("engine")),
+    ])
+}
+
+pub(crate) const ENGINE_OVERRIDES: &[&str] = &[
+    "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "OPENCODE_DB",
+];
+
 /// User configuration: `plugins-override/` (the same folder as `data` on macOS and Windows).
 pub fn config() -> Option<PathBuf> {
     Some(app()?.config().to_owned())

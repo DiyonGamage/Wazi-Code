@@ -35,14 +35,19 @@ use rune::machine::Attempt;
 
 pub(crate) use version_notice::VERSION_NOTICE;
 
+/// The bundled CLI used by the Reset usage flow to verify free usage on a fresh address.
+pub(crate) fn probe_binary() -> Option<PathBuf> {
+    cli::probe_binary()
+}
+
 /// How `ensure_service` enforces the bundled CLI version requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VersionPolicy {
     /// Standard launch/reconnect policy (`cli::service_version`).
     Standard,
     /// User-triggered restart: stop the current local service first and start a fresh bundled
-    /// one, so a changed engine environment (for example the egress proxy) and the bundled
-    /// CLI version both take effect even when the running service looked healthy.
+    /// one, so a changed engine environment and the bundled CLI version both take effect even
+    /// when the running service looked healthy.
     RequireBundled,
 }
 
@@ -709,7 +714,8 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
         }
         return service::state_dir_with(var).map(|d| d.join("opencode").join("service.json"));
     }
-    let state = if isolated { crate::dirs::data()? } else { service::state_dir_with(var)? };
+    // Use the same private path even on the initial probe before service_env runs.
+    let state = if isolated { crate::dirs::data()? } else { crate::dirs::engine_root()?.join("state") };
     let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|v| v == "local");
     let name = if local { "service-local.json" } else { "service.json" };
     Some(state.join("opencode").join(name))
@@ -719,6 +725,9 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
 fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBool) -> Result<ConnectedService, String> {
     let (reuse, isolated) = server_flags();
     let mut env = shell_env::service_env(isolated);
+    if !reuse && crate::dirs::engine_env().is_none() {
+        return Err("Cannot resolve Wazi's private OpenCode folders".into());
+    }
     let resolved = cli::resolve(&env, isolated)?;
     let file =
         registration_file(reuse, isolated, Some(&env)).ok_or_else(|| "Could not resolve service registration path".to_owned())?;
@@ -760,6 +769,10 @@ fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBoo
         command.push("0.0.0.0".into());
         command.push("--port".into());
         command.push(0x0c0c_u16.to_string());
+    } else if !reuse {
+        // Another OpenCode service can own the default port. Read the assigned
+        // loopback address from Wazi's private service.json after startup.
+        command.extend(["--hostname", "127.0.0.1", "--port", "0"].map(String::from));
     }
 
     let run = |req_version: Option<&str>| {

@@ -240,6 +240,7 @@ pub(crate) use opencode_platform::{askpass, telemetry, wall, wall_ms, web_fetch}
 mod app;
 mod dialogs;
 mod wazi;
+mod usage_reset;
 mod wazi_router;
 mod exports;
 mod kernel;

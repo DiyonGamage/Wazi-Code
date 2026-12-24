@@ -262,6 +262,8 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::settings::SettingsFeature);
     b.with_feature(&crate::wazi::Library);
     #[cfg(not(target_arch = "wasm32"))]
+    b.with_feature(&crate::usage_reset::UsageResetFeature);
+    #[cfg(not(target_arch = "wasm32"))]
     b.with_feature(&crate::wazi_router::EgressFeature);
     b.with_feature(&crate::background_notice::BackgroundNoticeFeature);
     #[cfg(not(target_arch = "wasm32"))]

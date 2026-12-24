@@ -1,4 +1,4 @@
-Wazi Code 0.5.0   /   Windows x64
+Wazi Code 0.5.1   /   Windows x64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
@@ -101,27 +101,48 @@ Browser and connections
   and choose Register this folder. Keep the Browser folder, gh.exe and
   Wazi Connect.exe beside the app. Editable code is in the Source ZIP.
 
+Reset usage
+  When "You've used today's free messages" replaces the message box,
+  click Reset usage. Wazi closes, opens a console and rotates your
+  Cloudflare WARP address, clears the stored sign-in, then checks whether
+  free usage works on the new address with the bundled CLI. If it is still
+  limited, the console keeps rotating and checking. When free usage works,
+  Wazi reopens and sends "continue" in the same chat. Reset usage needs
+  Cloudflare WARP; the console offers to install it if it is missing.
+  If WARP is in local proxy mode on port 40000, Wazi reopens using that
+  local proxy. Finish sending before resetting: the app closes first.
+
 Egress router (optional)
-  In the titlebar (top right), choose Egress. Routing sends this app's AI
-  requests through Cloudflare WARP's local proxy on 127.0.0.1:40000; the rest
-  of this PC is unaffected. Turning Routing on or off restarts the local
-  engine so new requests use the new route. If WARP is missing, Install
-  Cloudflare WARP downloads the official installer inside Wazi, verifies
-  Cloudflare's signature, and installs it after the Windows admin prompt.
-  Declining the prompt changes nothing.
+  The sidebar footer's Egress router button (or the compact Egress button in
+  the titlebar when the sidebar is hidden) routes this app's AI requests
+  through Cloudflare WARP's local proxy on 127.0.0.1:40000. The rest of the
+  PC is unaffected. Turning Routing on or off restarts the local engine so
+  new requests use the new route.
+  Routing only turns on after Wazi confirms traffic really passes through
+  WARP. If WARP says Connected but the route does not answer, Wazi reconnects
+  WARP once and shows the reason it still failed.
+  If WARP is missing, Install Cloudflare WARP downloads the official
+  installer inside Wazi, verifies Cloudflare's signature, and installs it
+  after the Windows admin prompt. Declining the prompt changes nothing.
   Rotate IP requests a fresh WARP registration and waits until your egress
   address actually changes. With Auto-rotate on (and Routing on), Wazi does
-  that automatically when the free-tier limit is hit - no need to open this
-  dialog. A successful rotation (manual or automatic) clears the saved
-  free-tier limit and restarts the local engine so the next request uses the
-  fresh quota. It also clears the saved free sign-in only (your other
+  that automatically when the free-tier limit is hit. A successful rotation
+  clears the saved free-tier limit and restarts the local engine so the next
+  request uses the fresh quota. It clears the saved free sign-in only (other
   providers stay signed in; a backup is kept under
   %APPDATA%\wazi-code\backups\). Each rotation tries up to three fresh
   addresses; failed automatic attempts retry with growing backoff (up to
   10 minutes), and if the free limit comes straight back after a rotation
-  the retries slow down the same way. If Cloudflare refuses new
-  registrations, Wazi reports it and waits before trying again.
-  Organization-managed WARP registrations are never rotated.
+  the retries slow down the same way. Organization-managed WARP
+  registrations are never rotated.
+
+New in 0.5.1
+  Reset usage and the Egress router are both available in this build. The
+  bundled engine now keeps its registration, settings and database under
+  the app profile's engine folder, separate from any OpenCode CLI you run
+  yourself. Reset usage clears the sign-in there and in the older shared
+  location. Egress router route checks use a built-in HTTP proxy probe with
+  curl fallbacks and report the concrete reason when a route fails.
 
 New in 0.5
   A new session opens on a clean backdrop with the Wazi Code header, a wide

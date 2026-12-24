@@ -58,7 +58,7 @@ pub enum Event {
     Hydrated { reset_at: Option<i64>, now_ms: i64 },
     LimitHit { created_ms: i64, retry_after_ms: Option<i64> },
     Tick { now_ms: i64 },
-    /// Clears the hold after the egress route changed and a fresh quota is available.
+    /// Clears the hold after a usage reset confirmed free usage is available again.
     Clear,
     /// Used by scenes/stories to force a specific panel state without persisting.
     #[cfg(not(target_arch = "wasm32"))]
@@ -145,8 +145,8 @@ pub(crate) fn on_step_failed(s: &mut App, data: &Value) -> bool {
     changed
 }
 
-/// Clears an active free-tier hold (for example after the egress address changed) and persists
-/// the reset so it stays cleared across restarts.
+/// Clears an active free-tier hold (for example after a usage reset confirmed fresh free usage)
+/// and persists the reset so it stays cleared across restarts.
 pub(crate) fn clear(s: &mut App) -> bool {
     dispatch(s, Event::Clear)
 }
@@ -281,7 +281,15 @@ pub(crate) fn panel(s: &App, p: &Pal) -> El {
                 .child(text(t!("session.freeLimit.title")).font(UI_MED).color(p.text))
                 .child(text(description).font(UI.features("\"tnum\"")).color(p.muted).wrap()),
         )
-        .child(row().w_full().justify_end().center_y().gap(6.0).child(connect))
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .center_y()
+                .gap(6.0)
+                .child(crate::usage_reset::button(s, p))
+                .child(connect),
+        )
 }
 
 /// Kernel feature registration for the Free Limit Reached panel.

@@ -412,8 +412,13 @@ fn status_text(state: &RouterState) -> String {
     let ip = if report.ip.is_empty() { "—".to_owned() } else { report.ip.clone() };
     let warp = if report.warp.is_empty() { "—".to_owned() } else { report.warp.clone() };
     let managed = if report.managed { " (organization managed)" } else { "" };
+    let detail = if report.detail.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", report.detail)
+    };
     format!(
-        "WARP {} · {} · {conn}{managed}\n{} · warp={warp}\nRouting {routing} · Auto-rotate {auto}",
+        "WARP {} · {} · {conn}{managed}\n{} · warp={warp}\nRouting {routing} · Auto-rotate {auto}{detail}",
         report.version, report.mode, ip
     )
 }

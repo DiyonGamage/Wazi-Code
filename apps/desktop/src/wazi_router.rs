@@ -114,6 +114,8 @@ struct Report {
     managed: bool,
     ip: String,
     warp: String,
+    /// Why the route check failed or what it saw, shown under the status in the Egress dialog.
+    detail: String,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

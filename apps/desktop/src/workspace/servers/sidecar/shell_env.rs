@@ -81,12 +81,21 @@ fn apply_service_overrides(env: &mut BTreeMap<String, String>, isolated: bool) {
     env.insert("OPENCODE_EXPERIMENTAL_FILEWATCHER".into(), "true".into());
     env.insert("OPENCODE_CLIENT".into(), "desktop".into());
 
+    if !super::server_flags().0 && let Some(paths) = crate::dirs::engine_env() {
+        env.retain(|key, _| {
+            !crate::dirs::ENGINE_OVERRIDES.iter().any(|k| key.eq_ignore_ascii_case(k))
+                && !paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k))
+        });
+        for (key, path) in paths {
+            env.insert(key.into(), path.to_string_lossy().into_owned());
+        }
+    }
     if isolated && let Some(data) = crate::dirs::data() {
         env.insert("XDG_STATE_HOME".into(), data.to_string_lossy().into_owned());
     }
 
-    crate::wazi_router::apply_env(env);
     apply_loopback_no_proxy(env);
+    crate::wazi_router::apply_env(env);
 }
 
 /// Full user environment merged with the cached Unix login-shell environment, for plugin child
