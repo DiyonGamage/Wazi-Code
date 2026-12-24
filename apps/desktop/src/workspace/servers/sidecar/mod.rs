@@ -691,6 +691,25 @@ fn server_flags() -> (bool, bool) {
     (reuse, isolated)
 }
 
+/// Keeps OpenCode client discovery away from the shared global `service.json` registration: the
+/// desktop adopts only the service its own sidecar launched in Wazi's private engine state folder.
+/// A debug launch that reuses a development server keeps upstream's public registration lookup.
+pub(crate) fn configure_private_registration() {
+    let (reuse, isolated) = server_flags();
+    if reuse {
+        return;
+    }
+    let Some(state) = private_state_dir(isolated) else {
+        eprintln!("opencode-rune: could not resolve Wazi's private OpenCode state folder");
+        return;
+    };
+    opencode_kit::local_service::set_private_state_dir(state);
+}
+
+fn private_state_dir(isolated: bool) -> Option<PathBuf> {
+    if isolated { crate::dirs::data() } else { crate::dirs::engine_root().map(|r| r.join("state")) }
+}
+
 fn lookup_env(env: Option<&BTreeMap<String, String>>, key: &str) -> Option<std::ffi::OsString> {
     let Some(map) = env else {
         return std::env::var_os(key);
@@ -715,7 +734,7 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
         return service::state_dir_with(var).map(|d| d.join("opencode").join("service.json"));
     }
     // Use the same private path even on the initial probe before service_env runs.
-    let state = if isolated { crate::dirs::data()? } else { crate::dirs::engine_root()?.join("state") };
+    let state = private_state_dir(isolated)?;
     let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|v| v == "local");
     let name = if local { "service-local.json" } else { "service.json" };
     Some(state.join("opencode").join(name))

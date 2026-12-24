@@ -562,6 +562,9 @@ pub fn run_native() {
     if genui::skill::maybe_cli() {
         return;
     }
+    // Confine OpenCode client discovery to Wazi's own private engine registration, never the
+    // shared global `service.json` another OpenCode app may have written.
+    servers::sidecar::configure_private_registration();
     // The exe's own pages for this launch, asked for at once on a thread instead of one disk
     // read per page fault (a new build's first start, or memory pressure since the last one).
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

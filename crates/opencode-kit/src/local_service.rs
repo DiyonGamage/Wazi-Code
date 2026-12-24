@@ -6,9 +6,14 @@
 //! (`OPENCODE_DESKTOP_SERVER_CHANNEL=local`). The CLI's own config (`hostname`, `port`,
 //! `password` in `OPENCODE_CONFIG_DIR`, else `<config>/opencode/service.json`) comes after, for a
 //! service that hasn't registered.
+//!
+//! A desktop that runs its own bundled service can call [`set_private_state_dir`] to confine
+//! discovery to its private `<state_dir>/opencode/service.json` and never adopt another client's
+//! registration from the shared global state or config folders.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -59,13 +64,29 @@ pub fn parse_service_json(text: &str) -> Option<LocalService> {
     Some(LocalService { base: format!("http://{host}:{port}"), port, password })
 }
 
-/// The files to try, in order, from an environment lookup (see the module docs).
-fn candidate_paths(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+/// When set, discovery reads only this private state folder's registration, never the shared
+/// global state or config fallbacks. Set once at desktop launch before the bundled service starts.
+static PRIVATE_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Confines local-service discovery to `state_dir/opencode/service.json` (or `service-local.json`
+/// for `OPENCODE_DESKTOP_SERVER_CHANNEL=local`). Later calls are ignored.
+pub fn set_private_state_dir(state_dir: PathBuf) {
+    let _ = PRIVATE_STATE_DIR.set(state_dir);
+}
+
+fn registration_name(var: &impl Fn(&str) -> Option<OsString>) -> &'static str {
+    let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|c| c == "local");
+    if local { "service-local.json" } else { "service.json" }
+}
+
+fn candidate_paths_with(private_state_dir: Option<&Path>, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let registration = registration_name(&var);
+    if let Some(state_dir) = private_state_dir {
+        return vec![state_dir.join("opencode").join(registration)];
+    }
     let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = rune_core::dirs::home_from(&var);
     let xdg = |k: &str, fallback: &[&str]| set(k).or_else(|| Some(fallback.iter().fold(home.clone()?, |p, part| p.join(part))));
-    let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|c| c == "local");
-    let registration = if local { "service-local.json" } else { "service.json" };
     [
         xdg("XDG_STATE_HOME", &[".local", "state"]).map(|d| d.join("opencode").join(registration)),
         set("OPENCODE_CONFIG_DIR").map(|d| d.join("service.json")),
@@ -74,6 +95,11 @@ fn candidate_paths(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// The files to try, in order, from an environment lookup (see the module docs).
+fn candidate_paths(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    candidate_paths_with(PRIVATE_STATE_DIR.get().map(PathBuf::as_path), var)
 }
 
 pub fn read_local_service_from(paths: &[PathBuf]) -> Option<LocalService> {
@@ -243,5 +269,83 @@ fn explicit_env_url() -> bool {
         std::env::var_os("OPENCODE_SERVER_URL")
             .is_some_and(|v| v.to_str().is_some_and(|v| !v.trim().is_empty()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| OsString::from(v))
+    }
+
+    #[test]
+    fn private_state_dir_ignores_global_registrations() {
+        let env = lookup(&[
+            ("XDG_STATE_HOME", r"C:\Users\someone\.local\state"),
+            ("OPENCODE_CONFIG_DIR", r"C:\Users\someone\.config\opencode"),
+            ("XDG_CONFIG_HOME", r"C:\Users\someone\.config"),
+        ]);
+        let private = Path::new(r"C:\AppData\wazi-code\engine\state");
+        assert_eq!(
+            candidate_paths_with(Some(private), env),
+            vec![private.join("opencode").join("service.json")]
+        );
+    }
+
+    #[test]
+    fn private_state_dir_honors_local_channel() {
+        let env = lookup(&[("OPENCODE_DESKTOP_SERVER_CHANNEL", "local")]);
+        let private = Path::new("/tmp/wazi/state");
+        assert_eq!(
+            candidate_paths_with(Some(private), env),
+            vec![private.join("opencode").join("service-local.json")]
+        );
+    }
+
+    #[test]
+    fn set_private_state_dir_confines_candidate_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("engine").join("state");
+        set_private_state_dir(private.clone());
+        assert_eq!(
+            candidate_paths(|_| None),
+            vec![private.join("opencode").join("service.json")]
+        );
+    }
+
+    #[test]
+    fn reads_registration_from_private_candidates_only() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("private-state");
+        let global = root.path().join("global-state");
+        let private_file = private.join("opencode").join("service.json");
+        let global_file = global.join("opencode").join("service.json");
+        std::fs::create_dir_all(private_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global_file,
+            r#"{"version":"2.2.5","url":"http://127.0.0.1:28894","password":"global"}"#,
+        )
+        .unwrap();
+        let pairs = [("XDG_STATE_HOME", global.to_str().unwrap())];
+        let env = lookup(&pairs);
+        assert_eq!(
+            read_local_service_from(&candidate_paths_with(Some(&private), env))
+                .as_ref()
+                .map(|s| (s.port, s.password.as_deref())),
+            None
+        );
+        std::fs::write(
+            &private_file,
+            r#"{"version":"2.6.3","url":"http://127.0.0.1:62421","password":"private"}"#,
+        )
+        .unwrap();
+        let env = lookup(&pairs);
+        let svc = read_local_service_from(&candidate_paths_with(Some(&private), env)).unwrap();
+        assert_eq!(svc.base, "http://127.0.0.1:62421");
+        assert_eq!(svc.port, 62421);
+        assert_eq!(svc.password.as_deref(), Some("private"));
+    }
 }
 

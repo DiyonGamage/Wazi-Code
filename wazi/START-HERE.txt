@@ -1,4 +1,4 @@
-Wazi Code 0.6.1   /   Windows x64
+Wazi Code 0.6.2   /   Windows x64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
@@ -157,6 +157,13 @@ Egress router (optional)
   turn Routing off. Inherited ALL_PROXY values are ignored and "*" is
   removed from NO_PROXY while routing so engine traffic cannot bypass
   WARP.
+
+New in 0.6.2
+  Fixes the flickering and busy reconnect loop that could appear when
+  another OpenCode-based app was also installed. Wazi now looks only at
+  its own bundled engine registration instead of another app's shared
+  global service, so it stays connected to its bundled engine, shows no
+  version-mismatch popup, and settles down after launch.
 
 New in 0.6.1
   Fixes wired Ethernet and home-router setups. Wazi now turns off WARP's

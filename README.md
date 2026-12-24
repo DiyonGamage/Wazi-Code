@@ -1,13 +1,20 @@
-# Wazi Code 0.6.1 • Windows x64 preview
+# Wazi Code 0.6.2 • Windows x64 preview
 
 Created by **zyfex : Lfr studios**
 I build business automations and websites. [Visit Lfr studios](https://lfrstudio.pages.dev/)
 
 Independent MIT-licensed desktop fork of [OpenCode Rune](https://github.com/anomalyco/opencode-rune/tree/015fd9139798e77a7f8a1de9cf5e7d4be256acb8). The Rust desktop uses the OpenCode v2 service for tools, session history, file edits, permissions and authentication. See [the portable guide](wazi/START-HERE.txt) for first use.
 
-## Version 0.6.1
+## Version 0.6.2
 
 See LOCAL-BUILD.txt for the local build launcher and wazi/START-HERE.txt for first use. The draft header, starter shelf and session tabs live in apps/desktop/src/wazi.rs and apps/desktop/src/shell/view. Browser navigation guards are in plugins/browser/mcp.js.
+
+## What changed in 0.6.2
+
+This release fixes the glitching and reconnect loop some Windows launches showed when another OpenCode-based app was installed.
+
+- **Wazi keeps its own bundled engine.** Local-service discovery is now confined to Wazi's private `engine/state/opencode/service.json` registration (plus the isolated development override) instead of the shared global `service.json` another OpenCode or FocusCode install writes. Previously the health check could adopt that other app's older service (for example OpenCode 2.2.5) while Wazi's bundled 2.6.3 engine was running, producing a version-mismatch notice and repeated connect/disconnect cycles that pegged CPU and made the window flicker. The private registration path is shared with the sidecar launcher so startup and probes can no longer disagree.
+- **No shared-folder adoption while debugging.** Debug runs that explicitly reuse a development server still follow upstream's public registration lookup (`OPENCODE_DESKTOP_REUSE_SERVER=1`); normal launches never read or modify another app's global registration.
 
 ## What changed in 0.6.1
 
