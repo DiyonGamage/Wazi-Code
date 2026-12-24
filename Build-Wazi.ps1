@@ -11,7 +11,7 @@ try {
     $env:OPENCODE_RUNE_WINDOW_TITLE = 'Wazi Code'
     $env:OPENCODE_RUNE_BUNDLE_ID = 'dev.wazi.code'
     $env:OPENCODE_RUNE_URL_SCHEME = 'wazi'
-    $env:OPENCODE_RUNE_VERSION = '0.6.0'
+    $env:OPENCODE_RUNE_VERSION = '0.6.1'
     if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $root 'target' }
     $target = 'x86_64-pc-windows-msvc'
     $profile = if ($Optimized) { 'release-quick' } else { 'dev-fast' }

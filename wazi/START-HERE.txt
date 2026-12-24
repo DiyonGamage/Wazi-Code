@@ -1,4 +1,4 @@
-Wazi Code 0.6.0   /   Windows x64
+Wazi Code 0.6.1   /   Windows x64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
@@ -116,8 +116,11 @@ Reset usage
   reconnected, the saved sign-in and limit panel stay, and Wazi still
   reopens. Reset usage needs Cloudflare WARP; the console offers to
   install it if it is missing. If WARP is in local proxy mode on port
-  40000, Wazi reopens using that local proxy. Finish sending before
-  resetting: the app closes first.
+  40000, Wazi reopens using that local proxy and keeps the engine routed
+  through it. On Ethernet or home Wi-Fi, WARP's Trusted Networks setting
+  can turn WARP off by itself; Wazi switches that off while routing or
+  resetting and restores it when Routing is turned off. Finish sending
+  before resetting: the app closes first.
 
 Egress router (optional)
   The sidebar footer's Egress router button (or the compact Egress button in
@@ -148,6 +151,21 @@ Egress router (optional)
   and the dialog says the local proxy is not listening. Refresh or turn
   Routing on again after WARP reconnects; the indicator returns to "On"
   by itself once the port answers.
+  If WARP is set to turn off on Ethernet or Wi-Fi networks (Trusted
+  Networks), Wazi switches those settings off while Routing is on so a
+  wired home router does not disconnect WARP, and restores them when you
+  turn Routing off. Inherited ALL_PROXY values are ignored and "*" is
+  removed from NO_PROXY while routing so engine traffic cannot bypass
+  WARP.
+
+New in 0.6.1
+  Fixes wired Ethernet and home-router setups. Wazi now turns off WARP's
+  Trusted Networks auto-off (Ethernet/Wi-Fi) while routing or rotating
+  and restores it when Routing is turned off. Reset usage now keeps the
+  engine on the fresh WARP proxy address after a successful reset instead
+  of falling back to the home IP. Proxy environment handling ignores
+  ALL_PROXY and removes NO_PROXY=* wildcards while routing, and WARP
+  connect waits longer on slow home connections.
 
 New in 0.6.0
   Reset usage now runs a built-in worker in Wazi Code.exe instead of a

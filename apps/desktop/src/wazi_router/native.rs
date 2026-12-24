@@ -297,13 +297,19 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Ok(Msg::Done(outcome)) => {
-                let (clears_limit, enable_routing) = {
+                let (clears_limit, save) = {
                     let state = s.kernel.slots.get_mut(&STATE);
                     let was_rotate = matches!(state.phase, Phase::Busy { clears_limit: true, .. });
                     state.phase = Phase::Idle;
                     if outcome.ok && outcome.enable_routing {
                         state.prefs.enabled = true;
                     }
+                    // WARP trusted-network toggles Wazi switched off so WARP stays connected on
+                    // this network: remember them so Routing off restores them later.
+                    if outcome.trusted_changed != 0 {
+                        state.prefs.trusted_restore |= outcome.trusted_changed;
+                    }
+                    let save = (outcome.ok && outcome.enable_routing) || outcome.trusted_changed != 0;
                     // Refresh tool health on every finished job; enabling routing already
                     // verified the local WARP proxy is listening.
                     state.proxy_alive = if !state.prefs.enabled {
@@ -325,9 +331,9 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                         }
                     }
                     push_line(state, outcome.summary.clone());
-                    (was_rotate, outcome.ok && outcome.enable_routing)
+                    (was_rotate, save)
                 };
-                if enable_routing {
+                if save {
                     save_prefs(s.kernel.slots.get(&STATE).prefs);
                 }
                 changed = true;
@@ -462,14 +468,26 @@ fn status_text(state: &RouterState) -> String {
     } else {
         String::new()
     };
+    let trusted = if prefs.trusted_restore != 0 {
+        let kinds = super::trusted_mask_label(prefs.trusted_restore);
+        if prefs.enabled {
+            format!(
+                "\nWARP trusted-network auto-off ({kinds}) is off while routing is on; it is restored when Routing is turned off."
+            )
+        } else {
+            format!("\nRestoring WARP trusted-network auto-off ({kinds}).")
+        }
+    } else {
+        String::new()
+    };
     let Some(report) = &state.report else {
         return format!(
-            "Routing {routing} · Auto-rotate {auto}\nOpen Refresh to check WARP status.{watch}"
+            "Routing {routing} · Auto-rotate {auto}\nOpen Refresh to check WARP status.{watch}{trusted}"
         );
     };
     if report.cli.is_none() {
         return format!(
-            "Cloudflare WARP is not installed yet.\nRouting {routing} · Auto-rotate {auto} · 127.0.0.1:{}{watch}",
+            "Cloudflare WARP is not installed yet.\nRouting {routing} · Auto-rotate {auto} · 127.0.0.1:{}{watch}{trusted}",
             prefs.port
         );
     }
@@ -483,7 +501,7 @@ fn status_text(state: &RouterState) -> String {
         format!("\n{}", report.detail)
     };
     format!(
-        "WARP {} · {} · {conn}{managed}\n{} · warp={warp}\nRouting {routing} · Auto-rotate {auto}{detail}{watch}",
+        "WARP {} · {} · {conn}{managed}\n{} · warp={warp}\nRouting {routing} · Auto-rotate {auto}{detail}{watch}{trusted}",
         report.version, report.mode, ip
     )
 }
@@ -599,10 +617,25 @@ fn card(s: &App, p: &Pal) -> El {
                             return;
                         }
                         if s.kernel.slots.get(&STATE).prefs.enabled {
-                            let state = s.kernel.slots.get_mut(&STATE);
-                            state.prefs.enabled = false;
-                            state.proxy_alive = None;
-                            save_prefs(state.prefs);
+                            let restore = {
+                                let state = s.kernel.slots.get_mut(&STATE);
+                                state.prefs.enabled = false;
+                                state.proxy_alive = None;
+                                let restore = state.prefs.trusted_restore;
+                                state.prefs.trusted_restore = 0;
+                                save_prefs(state.prefs);
+                                restore
+                            };
+                            if restore != 0 {
+                                // Put WARP's trusted-network auto-off back the way the user had it.
+                                let _ = std::thread::Builder::new()
+                                    .name("wazi-egress-trusted".into())
+                                    .spawn(move || {
+                                        if let Some(cli) = super::worker::resolve_cli() {
+                                            super::worker::restore_trusted_warp(&cli, restore);
+                                        }
+                                    });
+                            }
                             if restart_engine(s) {
                                 crate::status_toast::say(
                                     s,

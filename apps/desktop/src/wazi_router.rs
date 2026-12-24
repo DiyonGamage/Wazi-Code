@@ -15,18 +15,26 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
 
+/// WARP "Trusted Networks" toggle bits Wazi switched off so WARP could stay connected; remembered
+/// in `egress.json` and restored when routing is turned off.
+#[cfg(not(target_arch = "wasm32"))]
+const TRUSTED_ETHERNET: u8 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const TRUSTED_WIFI: u8 = 2;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct Prefs {
     enabled: bool,
     auto: bool,
     port: u16,
+    trusted_restore: u8,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for Prefs {
     fn default() -> Self {
-        Self { enabled: false, auto: true, port: 40000 }
+        Self { enabled: false, auto: true, port: 40000, trusted_restore: 0 }
     }
 }
 
@@ -51,7 +59,28 @@ fn load_prefs() -> Prefs {
     {
         prefs.port = port as u16;
     }
+    if let Some(kinds) = value["trustedRestore"].as_array() {
+        for kind in kinds.iter().filter_map(Value::as_str) {
+            match kind {
+                "ethernet" => prefs.trusted_restore |= TRUSTED_ETHERNET,
+                "wifi" => prefs.trusted_restore |= TRUSTED_WIFI,
+                _ => {}
+            }
+        }
+    }
     prefs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trusted_restore_json(mask: u8) -> Value {
+    let mut kinds = Vec::new();
+    if mask & TRUSTED_ETHERNET != 0 {
+        kinds.push("ethernet");
+    }
+    if mask & TRUSTED_WIFI != 0 {
+        kinds.push("wifi");
+    }
+    Value::Array(kinds.into_iter().map(Value::from).collect())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,8 +89,47 @@ fn save_prefs(prefs: Prefs) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let body = json!({ "enabled": prefs.enabled, "auto": prefs.auto, "port": prefs.port });
+    let body = json!({
+        "enabled": prefs.enabled,
+        "auto": prefs.auto,
+        "port": prefs.port,
+        "trustedRestore": trusted_restore_json(prefs.trusted_restore),
+    });
     let _ = std::fs::write(path, body.to_string());
+}
+
+/// Turns Egress routing on and records the WARP proxy port plus any trusted-network toggles Wazi
+/// switched off for WARP. Used after a verified Reset usage in proxy mode so the relaunched app's
+/// engine keeps using the rotated WARP address.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn enable_routing_pref(port: u16, trusted_mask: u8) {
+    let mut prefs = load_prefs();
+    prefs.enabled = true;
+    prefs.port = port;
+    prefs.trusted_restore |= trusted_mask;
+    save_prefs(prefs);
+}
+
+/// Remembers trusted-network toggles Wazi switched off so they can still be restored when routing
+/// is turned off later (used when WARP carries traffic in its system-wide mode).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remember_trusted_restore(trusted_mask: u8) {
+    if trusted_mask == 0 {
+        return;
+    }
+    let mut prefs = load_prefs();
+    prefs.trusted_restore |= trusted_mask;
+    save_prefs(prefs);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn trusted_mask_label(mask: u8) -> String {
+    match (mask & TRUSTED_ETHERNET != 0, mask & TRUSTED_WIFI != 0) {
+        (true, true) => "Ethernet and Wi-Fi".into(),
+        (true, false) => "Ethernet".into(),
+        (false, true) => "Wi-Fi".into(),
+        (false, false) => String::new(),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -81,9 +149,35 @@ pub(crate) fn egress_port() -> u16 {
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
 pub(crate) use worker::{
     Route, WarpMode, configure_proxy_retry, connect_warp, current_route, ensure_proxy, fresh_registration,
-    install_warp, probe_route, purge_free_identity, resolve_cli, verify_route, wait_new_address,
-    warp_connected, warp_managed, warp_mode,
+    install_warp, probe_route, purge_free_identity, resolve_cli, restore_trusted_warp, unblock_trusted_warp,
+    verify_route, wait_new_address, warp_connected, warp_managed, warp_mode,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+/// `NO_PROXY`/`no_proxy` entries that keep loopback direct while dropping any `*` wildcard, which
+/// would otherwise make the bundled engine bypass the WARP proxy entirely.
+fn routed_no_proxy(env: &BTreeMap<String, String>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Some(value) = env.get(key) {
+            for piece in value.split(',') {
+                let piece = piece.trim();
+                if !piece.is_empty()
+                    && piece != "*"
+                    && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece))
+                {
+                    parts.push(piece.to_owned());
+                }
+            }
+        }
+    }
+    for loopback in ["127.0.0.1", "localhost", "::1"] {
+        if !parts.iter().any(|part| part.eq_ignore_ascii_case(loopback)) {
+            parts.push(loopback.to_owned());
+        }
+    }
+    parts.join(",")
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn clear_router_env(env: &mut BTreeMap<String, String>) {
@@ -111,6 +205,13 @@ pub fn apply_env(env: &mut BTreeMap<String, String>) {
             env.insert(key.into(), proxy.clone());
         }
         env.insert("WAZI_PROXY".into(), proxy);
+        // An inherited ALL_PROXY (or NO_PROXY=*) from another tool would route engine traffic
+        // around WARP. The router owns the proxy keys while routing is on.
+        env.remove("ALL_PROXY");
+        env.remove("all_proxy");
+        let no_proxy = routed_no_proxy(env);
+        env.insert("NO_PROXY".into(), no_proxy.clone());
+        env.insert("no_proxy".into(), no_proxy);
         return;
     }
     clear_router_env(env);
@@ -144,6 +245,9 @@ struct Outcome {
     report: Option<Report>,
     restart_engine: bool,
     enable_routing: bool,
+    /// WARP trusted-network toggles Wazi switched off so WARP could connect; the UI records
+    /// them in `egress.json` and restores them when routing is turned off.
+    trusted_changed: u8,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,13 +1,21 @@
-# Wazi Code 0.6.0 • Windows x64 preview
+# Wazi Code 0.6.1 • Windows x64 preview
 
 Created by **zyfex : Lfr studios**
 I build business automations and websites. [Visit Lfr studios](https://lfrstudio.pages.dev/)
 
 Independent MIT-licensed desktop fork of [OpenCode Rune](https://github.com/anomalyco/opencode-rune/tree/015fd9139798e77a7f8a1de9cf5e7d4be256acb8). The Rust desktop uses the OpenCode v2 service for tools, session history, file edits, permissions and authentication. See [the portable guide](wazi/START-HERE.txt) for first use.
 
-## Version 0.6
+## Version 0.6.1
 
 See LOCAL-BUILD.txt for the local build launcher and wazi/START-HERE.txt for first use. The draft header, starter shelf and session tabs live in apps/desktop/src/wazi.rs and apps/desktop/src/shell/view. Browser navigation guards are in plugins/browser/mcp.js.
+
+## What changed in 0.6.1
+
+This release fixes Ethernet and home-router setups where WARP or the routed engine could drop off the network.
+
+- **WARP trusted networks no longer break Routing or Reset usage.** If Cloudflare WARP is set to turn itself off on Ethernet or Wi-Fi networks (Trusted Networks), Wazi now reads `disable_for_ethernet` / `disable_for_wifi` from WARP's settings and switches those toggles off before connecting or rotating. The switched flags are remembered in `egress.json` (`trustedRestore`) and put back when Routing is turned off. The Egress dialog explains when WARP is set to auto-off on the current network. The connect wait is also extended to about 28 seconds for slower home links.
+- **Reset usage keeps the fresh address.** After a verified reset in WARP proxy mode, the worker now enables the Egress routing preference before relaunching, so the reopened app's engine stays on the rotated WARP proxy instead of dropping back to the home IP. Direct/system-WARP success records any trusted-network changes for later restore. The relaunch and CLI probe environments strip `ALL_PROXY`/`all_proxy` and drop `*` from inherited `NO_PROXY` lists so traffic cannot bypass WARP.
+- **Proxy environment hardening in the app.** While Routing is on, the engine environment removes inherited `ALL_PROXY`/`all_proxy` and sanitizes `NO_PROXY`/`no_proxy` (drops `*`, keeps other entries and loopback) so the bundled engine cannot bypass the local WARP proxy.
 
 ## What changed in 0.6.0
 

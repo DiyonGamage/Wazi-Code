@@ -156,6 +156,47 @@ pub(crate) fn warp_mode(cli: &Path) -> Option<WarpMode> {
     }
 }
 
+/// WARP "Trusted Networks" switches that auto-disconnect WARP on wired/wireless networks
+/// (`warp-cli trusted ethernet|wifi`), read from the settings JSON.
+fn trusted_blocked_flags(cli: &Path) -> u8 {
+    let Some(settings) = warp_json(cli, &["settings"]) else { return 0 };
+    let s = &settings["settings"];
+    let mut flags = 0;
+    if s["disable_for_ethernet"].as_bool() == Some(true) {
+        flags |= super::TRUSTED_ETHERNET;
+    }
+    if s["disable_for_wifi"].as_bool() == Some(true) {
+        flags |= super::TRUSTED_WIFI;
+    }
+    flags
+}
+
+/// Lets WARP stay connected on networks marked as trusted (where WARP would otherwise turn itself
+/// off, which breaks wired Ethernet/household routers). Only settings currently blocking are
+/// changed; returns a bitmask of what was switched off so it can be restored later.
+pub(crate) fn unblock_trusted_warp(cli: &Path) -> u8 {
+    let mut changed = 0;
+    for (kind, flag) in [("ethernet", super::TRUSTED_ETHERNET), ("wifi", super::TRUSTED_WIFI)] {
+        if trusted_blocked_flags(cli) & flag == 0 {
+            continue;
+        }
+        let (ok, _) = warp(cli, &["trusted", kind, "disable"]);
+        if ok {
+            changed |= flag;
+        }
+    }
+    changed
+}
+
+/// Restores WARP trusted-network toggles previously switched off by [`unblock_trusted_warp`].
+pub(crate) fn restore_trusted_warp(cli: &Path, mask: u8) {
+    for (kind, flag) in [("ethernet", super::TRUSTED_ETHERNET), ("wifi", super::TRUSTED_WIFI)] {
+        if mask & flag != 0 {
+            let _ = warp(cli, &["trusted", kind, "enable"]);
+        }
+    }
+}
+
 fn configure_proxy(cli: &Path, port: u16) -> Result<(), String> {
     let (mut mode_ok, _) = warp(cli, &["mode", "proxy"]);
     if !mode_ok {
@@ -515,6 +556,15 @@ fn base_report(cli: Option<&Path>, fallback_port: u16) -> Report {
     }
     report.connected = warp_connected(cli);
     report.managed = warp_managed(cli) == Some(true);
+    if !report.connected {
+        let blocked = trusted_blocked_flags(cli);
+        if blocked != 0 {
+            report.detail = format!(
+                "Cloudflare WARP is set to turn off on {} networks (Trusted Networks). Turn Routing on and Wazi switches that off while routing is in use.",
+                super::trusted_mask_label(blocked)
+            );
+        }
+    }
     report
 }
 
@@ -584,7 +634,7 @@ pub(crate) fn connect_warp(cli: &Path) -> Result<(), String> {
             return Err(format!("WARP refused to connect: {}", out.trim()));
         }
     }
-    for _ in 0..28 {
+    for _ in 0..40 {
         if warp_connected(cli) {
             return Ok(());
         }
@@ -899,6 +949,7 @@ fn job_status(step: &dyn Fn(Msg)) -> Outcome {
             report: Some(report),
             restart_engine: false,
             enable_routing: false,
+            trusted_changed: 0,
         };
     }
     Outcome {
@@ -907,6 +958,7 @@ fn job_status(step: &dyn Fn(Msg)) -> Outcome {
         report: Some(report),
         restart_engine: false,
         enable_routing: false,
+        trusted_changed: 0,
     }
 }
 
@@ -919,6 +971,7 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             report: Some(collect_report(None, port)),
             restart_engine: false,
             enable_routing: false,
+            trusted_changed: 0,
         };
     };
     if warp_managed(&cli) == Some(true) {
@@ -928,16 +981,27 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             report: Some(collect_report(Some(&cli), port)),
             restart_engine: false,
             enable_routing: false,
+            trusted_changed: 0,
         };
     }
+    // WARP's trusted-network switches turn it off on Ethernet/Wi-Fi. Switch them off for the
+    // rotation; while routing stays on Wazi keeps them off and restores them when Routing is off.
+    let trusted = unblock_trusted_warp(&cli);
     step_text(step, "Checking the current address…");
     if let Err(err) = ensure_proxy(&cli, port) {
+        let trusted_changed = if load_prefs().enabled {
+            trusted
+        } else {
+            restore_trusted_warp(&cli, trusted);
+            0
+        };
         return Outcome {
             ok: false,
             summary: err,
             report: Some(collect_report(Some(&cli), port)),
             restart_engine: false,
             enable_routing: false,
+            trusted_changed,
         };
     }
     let route = Route::Proxy(port);
@@ -1003,22 +1067,31 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             report: Some(collect_report(Some(&cli), port)),
             restart_engine: true,
             enable_routing: false,
+            trusted_changed: trusted,
         };
     }
     // A failed rotation may have left WARP without a registration or disconnected. Restore a
     // working proxy so routing keeps going; the next automatic attempt can rotate again.
     step_text(step, "Rotation failed — restoring the WARP proxy…");
     let _ = ensure_proxy(&cli, port);
+    let trusted_changed = if load_prefs().enabled {
+        trusted
+    } else {
+        restore_trusted_warp(&cli, trusted);
+        0
+    };
     Outcome {
         ok: false,
         summary: failure,
         report: Some(collect_report(Some(&cli), port)),
         restart_engine: false,
         enable_routing: false,
+        trusted_changed,
     }
 }
 
-fn enable_failed(cli: &Path, port: u16, reason: &str, verdict: Option<&Verdict>) -> Outcome {
+fn enable_failed(cli: &Path, port: u16, reason: &str, verdict: Option<&Verdict>, trusted: u8) -> Outcome {
+    restore_trusted_warp(cli, trusted);
     let mut report = base_report(Some(cli), port);
     match verdict {
         Some(verdict) => {
@@ -1034,6 +1107,7 @@ fn enable_failed(cli: &Path, port: u16, reason: &str, verdict: Option<&Verdict>)
         report: Some(report),
         restart_engine: false,
         enable_routing: false,
+        trusted_changed: 0,
     }
 }
 
@@ -1046,11 +1120,15 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
             report: Some(collect_report(None, port)),
             restart_engine: false,
             enable_routing: false,
+            trusted_changed: 0,
         };
     };
+    // A home router on Ethernet is often a WARP "trusted network" where WARP switches itself off;
+    // switch that off while routing is on so the connection attempt is not undone by WARP.
+    let trusted = unblock_trusted_warp(&cli);
     step_text(step, "Preparing the Cloudflare WARP local proxy…");
     if let Err(err) = ensure_proxy(&cli, port) {
-        return enable_failed(&cli, port, &err, None);
+        return enable_failed(&cli, port, &err, None, trusted);
     }
     step_text(step, "Checking the route through Cloudflare WARP…");
     let route = Route::Proxy(port);
@@ -1066,7 +1144,7 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
                 step_text(step, "Checking the route again after reconnecting…");
                 verdict = verify_route(route, Duration::from_secs(30), PROBE_TIMEOUT);
             }
-            Err(err) => return enable_failed(&cli, port, &err, Some(&verdict)),
+            Err(err) => return enable_failed(&cli, port, &err, Some(&verdict), trusted),
         }
     }
     if verdict.route_ok() {
@@ -1079,8 +1157,10 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
             report: Some(report),
             restart_engine: true,
             enable_routing: true,
+            trusted_changed: trusted,
         };
     }
+    restore_trusted_warp(&cli, trusted);
     let head = if warp_connected(&cli) {
         format!(
             "Routing was not turned on. Cloudflare WARP connected, but traffic did not pass through 127.0.0.1:{port}."
@@ -1105,6 +1185,7 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
         report: Some(report),
         restart_engine: false,
         enable_routing: false,
+        trusted_changed: 0,
     }
 }
 
@@ -1168,6 +1249,7 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
     if let Some(cli) = resolve_cli() {
         // Already present: just configure it.
         step_text(step, "WARP is already installed — configuring proxy mode…");
+        let trusted = unblock_trusted_warp(&cli);
         return match ensure_proxy(&cli, port) {
             Ok(()) => Outcome {
                 ok: true,
@@ -1175,14 +1257,19 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
                 report: Some(collect_report(Some(&cli), port)),
                 restart_engine: true,
                 enable_routing: false,
+                trusted_changed: trusted,
             },
-            Err(err) => Outcome {
-                ok: false,
-                summary: err,
-                report: Some(collect_report(Some(&cli), port)),
-                restart_engine: false,
-                enable_routing: false,
-            },
+            Err(err) => {
+                restore_trusted_warp(&cli, trusted);
+                Outcome {
+                    ok: false,
+                    summary: err,
+                    report: Some(collect_report(Some(&cli), port)),
+                    restart_engine: false,
+                    enable_routing: false,
+                    trusted_changed: 0,
+                }
+            }
         };
     }
     let installed = install_warp(&mut |line| step_text(step, line));
@@ -1195,10 +1282,12 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
                 report: Some(collect_report(None, port)),
                 restart_engine: false,
                 enable_routing: false,
+                trusted_changed: 0,
             };
         }
     };
     step_text(step, "Configuring local proxy mode…");
+    let trusted = unblock_trusted_warp(&cli);
     match ensure_proxy(&cli, port) {
         Ok(()) => Outcome {
             ok: true,
@@ -1206,14 +1295,19 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
             report: Some(collect_report(Some(&cli), port)),
             restart_engine: true,
             enable_routing: false,
+            trusted_changed: trusted,
         },
-        Err(err) => Outcome {
-            ok: false,
-            summary: err,
-            report: Some(collect_report(Some(&cli), port)),
-            restart_engine: false,
-            enable_routing: false,
-        },
+        Err(err) => {
+            restore_trusted_warp(&cli, trusted);
+            Outcome {
+                ok: false,
+                summary: err,
+                report: Some(collect_report(Some(&cli), port)),
+                restart_engine: false,
+                enable_routing: false,
+                trusted_changed: 0,
+            }
+        }
     }
 }
 
@@ -1226,6 +1320,7 @@ fn job_install(_step: &dyn Fn(Msg)) -> Outcome {
         report: Some(collect_report(resolve_cli().as_deref(), load_prefs().port)),
         restart_engine: false,
         enable_routing: false,
+        trusted_changed: 0,
     }
 }
 

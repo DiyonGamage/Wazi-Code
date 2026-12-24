@@ -241,6 +241,8 @@ struct ResetOutcome {
     result: Result<(), String>,
     /// The local WARP proxy port, when WARP is left connected in local proxy mode.
     proxy_port: Option<u16>,
+    /// WARP trusted-network toggles Wazi switched off so WARP stays connected during the reset.
+    trusted_changed: u8,
 }
 
 fn run(con: &mut Console, config_path: &Path) -> i32 {
@@ -276,6 +278,7 @@ fn run(con: &mut Console, config_path: &Path) -> i32 {
         None => ResetOutcome {
             result: Err("the bundled OpenCode CLI was not found, so free usage cannot be verified.".into()),
             proxy_port: None,
+            trusted_changed: 0,
         },
     };
 
@@ -290,6 +293,22 @@ fn run(con: &mut Console, config_path: &Path) -> i32 {
         con.info("  Try again in a few minutes - free usage moves between addresses.");
     }
     write_result(&cfg.result_path, ok, &message);
+    if ok {
+        match outcome.proxy_port {
+            Some(port) => {
+                // Keep the relaunched app's engine on the fresh WARP address even if Egress
+                // routing was off before the reset.
+                wazi_router::enable_routing_pref(port, outcome.trusted_changed);
+                con.step(format!("engine routing is on for the new address (127.0.0.1:{port})."));
+            }
+            None => {
+                wazi_router::remember_trusted_restore(outcome.trusted_changed);
+                if outcome.trusted_changed != 0 {
+                    con.step("WARP trusted-network auto-off is recorded for later restore.");
+                }
+            }
+        }
+    }
 
     con.blank();
     con.step("starting Wazi Code again...");
@@ -380,6 +399,7 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         return ResetOutcome {
             result: Ok(()),
             proxy_port: active_proxy_port(cli.as_deref()),
+            trusted_changed: 0,
         };
     }
     if current_usage == Usage::Limited {
@@ -404,6 +424,7 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
                             "Cloudflare WARP is not available, so the address cannot be rotated. {err}"
                         )),
                         proxy_port: None,
+                        trusted_changed: 0,
                     };
                 }
             }
@@ -414,7 +435,15 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         return ResetOutcome {
             result: Err("This Cloudflare WARP registration is managed by an organization, so Wazi will not rotate it.".into()),
             proxy_port: active_proxy_port(Some(&cli)),
+            trusted_changed: 0,
         };
+    }
+
+    // WARP's trusted-network switches turn it off on Ethernet/Wi-Fi home networks. Switch them
+    // off for the reset and put them back if the reset fails.
+    let trusted = wazi_router::unblock_trusted_warp(&cli);
+    if trusted != 0 {
+        con.step("Cloudflare WARP was set to turn off on this network (Trusted Networks); switched that off for the reset.");
     }
 
     let egress_port = wazi_router::egress_port();
@@ -423,9 +452,11 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         Ok(route) => route,
         Err(err) => {
             let proxy_port = restore_warp(con, Some(&cli), egress_port);
+            wazi_router::restore_trusted_warp(&cli, trusted);
             return ResetOutcome {
                 result: Err(err),
                 proxy_port,
+                trusted_changed: 0,
             };
         }
     };
@@ -448,6 +479,7 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
             return ResetOutcome {
                 result: Ok(()),
                 proxy_port: active_proxy_port(Some(&cli)),
+                trusted_changed: trusted,
             };
         }
         con.step("this WARP address is used up too; looking for a fresh one...");
@@ -515,6 +547,7 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
                 return ResetOutcome {
                     result: Ok(()),
                     proxy_port: active_proxy_port(Some(&cli)),
+                    trusted_changed: trusted,
                 };
             }
             Usage::Limited => {
@@ -534,9 +567,11 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
 
     con.step("reconnecting Cloudflare WARP so the machine keeps its connection...");
     let proxy_port = restore_warp(con, Some(&cli), egress_port);
+    wazi_router::restore_trusted_warp(&cli, trusted);
     ResetOutcome {
         result: Err(failure),
         proxy_port,
+        trusted_changed: 0,
     }
 }
 
@@ -675,7 +710,10 @@ fn apply_cli_proxy_env(cmd: &mut Command, route: Route) {
                 if let Ok(value) = std::env::var(key) {
                     for piece in value.split(',') {
                         let piece = piece.trim();
-                        if !piece.is_empty() && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece)) {
+                        if !piece.is_empty()
+                            && piece != "*"
+                            && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece))
+                        {
                             parts.push(piece.to_owned());
                         }
                     }
@@ -831,12 +869,16 @@ fn apply_relaunch_proxy_env(cmd: &mut Command, proxy_port: Option<u16>) {
                 cmd.env(key, &proxy);
             }
             cmd.env("WAZI_PROXY", &proxy);
+            cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
             let mut parts: Vec<String> = Vec::new();
             for key in ["NO_PROXY", "no_proxy"] {
                 if let Ok(value) = std::env::var(key) {
                     for piece in value.split(',') {
                         let piece = piece.trim();
-                        if !piece.is_empty() && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece)) {
+                        if !piece.is_empty()
+                            && piece != "*"
+                            && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece))
+                        {
                             parts.push(piece.to_owned());
                         }
                     }
