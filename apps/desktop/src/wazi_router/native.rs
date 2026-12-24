@@ -29,7 +29,13 @@ const AUTO_STABLE_MS: i64 = 180_000;
 
 enum Phase {
     Idle,
-    Busy { rx: Receiver<Msg>, clears_limit: bool, deactivate: bool },
+    Busy {
+        rx: Receiver<Msg>,
+        clears_limit: bool,
+        /// The in-flight rotation was started automatically because a free-tier hold was active.
+        auto_rotate: bool,
+        deactivate: bool,
+    },
 }
 
 impl Default for Phase {
@@ -230,6 +236,7 @@ fn spawn_job(s: &mut App, job: Job) -> bool {
         return false;
     }
     let clears_limit = matches!(job, Job::Rotate { .. });
+    let auto_rotate = matches!(job, Job::Rotate { auto: true });
     let deactivate = matches!(job, Job::Deactivate { .. });
     let prefs = s.kernel.slots.get(&STATE).prefs.clone();
     let (tx, rx) = mpsc::channel::<Msg>();
@@ -251,7 +258,7 @@ fn spawn_job(s: &mut App, job: Job) -> bool {
             let at = now_ms(s);
             let hold = crate::free_limit::hold_reset(s);
             let state = s.kernel.slots.get_mut(&STATE);
-            state.phase = Phase::Busy { rx, clears_limit, deactivate };
+            state.phase = Phase::Busy { rx, clears_limit, auto_rotate, deactivate };
             state.watch_rx = None;
             state.lines.clear();
             if clears_limit {
@@ -308,10 +315,10 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Ok(Msg::Done(outcome)) => {
-                let (clears_limit, deactivate, save) = {
+                let (was_rotate, auto_rotate, deactivate, save) = {
                     let state = s.kernel.slots.get_mut(&STATE);
-                    let (was_rotate, clears_limit, deactivate) = match state.phase {
-                        Phase::Busy { clears_limit, deactivate, .. } => (clears_limit, clears_limit, deactivate),
+                    let (was_rotate, auto_rotate, deactivate) = match state.phase {
+                        Phase::Busy { clears_limit, auto_rotate, deactivate, .. } => (clears_limit, auto_rotate, deactivate),
                         Phase::Idle => (false, false, false),
                     };
                     state.phase = Phase::Idle;
@@ -348,20 +355,36 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     if was_rotate {
                         state.last_auto_ms = *s.now_ms;
                         state.last_ok = outcome.ok;
-                        if !outcome.ok {
+                        if outcome.ok {
+                            // The hold is cleared below; reset the relapse anchors so the next
+                            // limit hit on the new address is counted even when the provider
+                            // reports the same reset window.
+                            state.last_hold = None;
+                            state.counted_hold = None;
+                        } else {
                             state.auto_failures = state.auto_failures.saturating_add(1);
                         }
                     }
                     push_line(state, outcome.summary.clone());
-                    (clears_limit, deactivate, save)
+                    (was_rotate, auto_rotate, deactivate, save)
                 };
                 if save {
                     save_prefs(&s.kernel.slots.get(&STATE).prefs);
                 }
                 changed = true;
+                let auto_continue = if outcome.ok && was_rotate && auto_rotate {
+                    let hold = crate::free_limit::hold_reset(s).is_some();
+                    let session = match &*s.route {
+                        crate::Route::Session { id, .. } => Some(id.to_string()),
+                        _ => None,
+                    };
+                    (hold, session)
+                } else {
+                    (false, None)
+                };
                 if outcome.ok {
                     crate::status_toast::succeed(s, "Egress router", &outcome.summary);
-                    if clears_limit {
+                    if was_rotate {
                         clear_free_limit(s);
                     }
                 } else {
@@ -386,6 +409,11 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                             "Restart Wazi to apply the new route to the local engine.",
                         );
                     }
+                }
+                if let (true, Some(session)) = auto_continue {
+                    // The hold was cleared in this window without a relaunch: say `continue`
+                    // automatically once the restarted engine settles.
+                    crate::usage_reset::arm_continue(s, &session, 5000);
                 }
                 break;
             }

@@ -1,4 +1,4 @@
-Wazi Code 0.7.0   /   Windows x64
+Wazi Code 0.7.1   /   Windows x64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
@@ -179,6 +179,16 @@ Egress router (optional)
   cannot bypass the chosen route. Reset usage follows the selected backend:
   WARP rotates as before, Tor rotates circuits, and Proxy/WireGuard only
   verify free usage and clear the saved sign-in when it works.
+
+New in 0.7.1
+  Free usage limit is now fully automatic. When the limit hits, Wazi resets
+  usage on its own (restarts the worker, rotates the route, verifies free
+  usage and reopens the app) instead of waiting for a click on Reset usage,
+  then types and sends "continue" in the chat automatically. With Egress
+  routing and Auto-rotate on, the in-app rotation now also sends "continue"
+  as soon as the restarted engine is ready. Automatic attempts back off
+  exponentially, stop after 4 tries for the same hold, and wait 90 seconds
+  after a verified success so they can never restart-loop.
 
 New in 0.7.0
   Egress router now supports four backends: Cloudflare WARP (default), your

@@ -1,13 +1,21 @@
-# Wazi Code 0.7.0 • Windows x64 preview
+# Wazi Code 0.7.1 • Windows x64 preview
 
 Created by **zyfex : Lfr studios**
 I build business automations and websites. [Visit Lfr studios](https://lfrstudio.pages.dev/)
 
 Independent MIT-licensed desktop fork of [OpenCode Rune](https://github.com/anomalyco/opencode-rune/tree/015fd9139798e77a7f8a1de9cf5e7d4be256acb8). The Rust desktop uses the OpenCode v2 service for tools, session history, file edits, permissions and authentication. See [the portable guide](wazi/START-HERE.txt) for first use.
 
-## Version 0.7.0
+## Version 0.7.1
 
 See LOCAL-BUILD.txt for the local build launcher and wazi/START-HERE.txt for first use. The draft header, starter shelf and session tabs live in apps/desktop/src/wazi.rs and apps/desktop/src/shell/view. Browser navigation guards are in plugins/browser/mcp.js.
+
+## What changed in 0.7.1
+
+The free usage limit is now handled automatically from start to finish, with nothing to click or type.
+
+- **Automatic Reset usage.** When a `provider.free-limit` hold appears in a chat, `usage_reset::poll` starts the Reset usage worker by itself on a rotatable backend: Cloudflare WARP when Egress routing is off or Auto-rotate is off (and the registration is not organization-managed), or Tor while Egress routing is on with Tor selected. Proxy and WireGuard remain manual because they cannot be rotated. The app closes, the worker rotates and verifies free usage, reopens Wazi Code, clears the hold and continues.
+- **Automatic `continue`.** After a successful reset the reopened window clears the hold, arms the session and sends `continue` on its own once the engine and session are ready. When Egress routing and Auto-rotate are on for WARP, the in-app rotation now also arms the same automatic `continue` (5 seconds after clearing the hold so the restarted engine can settle). A relapse after a rotation is counted even when the provider reports the same reset window, so repeated misfires back off instead of rotating forever.
+- **No restart loops.** Automatic attempts are persisted in `usage-reset-auto.json` per hold: failed attempts back off 1, 2, 4 then 8 minutes, stop after 4 attempts for the same hold (the panel stays for a manual retry), and a verified success is followed by a 90 second guard before another automatic reset can start.
 
 ## What changed in 0.7.0
 
