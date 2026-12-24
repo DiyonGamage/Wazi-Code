@@ -1,0 +1,140 @@
+Wazi Code 0.5.0   /   Windows x64
+Created by zyfex : Lfr studios
+I build business automations and websites.
+https://lfrstudio.pages.dev/
+
+Close the older app. Extract the complete ZIP into a fresh folder, then open
+Wazi Code.exe. Keep the other files beside it.
+Tip: extract with 7-Zip (free) instead of Windows Explorer and no
+SmartScreen prompt appears at all. Explorer stamps extracted files as
+downloaded; 7-Zip does not. If you already extracted with Explorer, run
+Install.bat once (More info > Run anyway if Windows asks) - it removes
+those marks for everything else automatically. This is a portable, unsigned
+release preview. If you customized Wazi.profile.md, copy your version into
+the new folder. The optimized client uses a separate desktop preferences
+folder from 0.1. OpenCode may still reuse local credentials and sessions.
+
+What to try in 0.4
+  For an open-ended task, choose Standard in Task guides > Every message
+  and leave one-use guides off. This is the default. Wazi adds no extra
+  text in that mode. OpenCode still supplies its own instructions, tool
+  catalog, project context and conversation history. A new chat starts
+  without old turns. A guide applies once but remains in chat history.
+
+  For a browser task, choose Use browser or type your request directly.
+  Example prompt
+    Open my local site on port 3000. Test the search box with two queries.
+    Verify the results on screen and report anything that looks broken.
+  Use the Browser button in a project chat to see tabs. The agent can read
+  pages, take screenshots, click controls and fill supported text fields.
+  A tool-capable model is required. This feature works inside Wazi. It
+  does not add global control of Windows. Review permissions and use a
+  separate test account. Page contents and screenshots can reach your
+  provider. Never paste passwords into chat. The new fill action refuses
+  password inputs. This is not a security boundary for other tools.
+
+  For reusable projects, select Connectors > Templates. Try a starter
+  or search public GitHub by keyword, then copy a review prompt to chat.
+  The gallery works signed out. Search sends the query to GitHub. It
+  may be rate limited. Sign in via Apps > GitHub to let the agent search
+  templates and read repository READMEs through the connector. Review
+  the license, files and dependencies before you reuse a project.
+
+  Moving from 0.3 with linked accounts? Keep your previous folder until
+  you confirm the update. In Connectors > Setup help, choose Register
+  this folder, then reload configuration to use the new connector tools.
+
+Start a project
+  Open a folder you trust. Choose Free models to see every enabled OpenCode
+  model reporting zero prices in the catalog. The number changes over time
+  and a provider can impose limits. Connect provider is optional. Models
+  from separately connected providers and existing chats can incur charges.
+
+  Explore project, Review changes and Run checks add a draft you can edit.
+  Nothing is sent until you submit. In a project session the bottom bar
+  opens files, changes and a terminal without asking the AI.
+
+Choose how the AI helps
+  Plain chat is the default. Open Task guides for an optional one-message
+  guide, or choose Every message for instructions that apply in this window.
+  Select Standard to return to plain chat. Click a chosen guide again to
+  clear it. Shell input and commands bypass these additions.
+
+  To add personal instructions, edit Wazi.profile.md beside the app. Save
+  as UTF-8 under 16 KiB. In Task guides > Every message, select Load my
+  instructions. Reload after editing. Never put secrets in this file.
+
+  Selected guides and instructions go to the provider with the request.
+  Your chat bubble shows your words. The backend and other OpenCode clients
+  can retain or show the expanded text. Instructions do not change tool
+  permissions. Review changes and commands before approving them.
+
+Installation is optional. Install-Wazi.ps1 copies the package to your local
+Programs folder and makes a Start shortcut. If you installed an older copy there,
+move that folder aside before running this script. Keep shared OpenCode
+data unless you intend to remove it separately.
+
+This independent fork includes OpenCode CLI 2.6.3. See the bundled licenses.
+
+Browser and connections
+  In a project chat, click Browser or press Ctrl+Alt+B. Allow time for
+  Chromium to unpack on first use. Enter a URL or ask the agent to inspect
+  your page. Review site permissions before granting access. The engine
+  requires native Windows. Page rendering under Wine is unsupported.
+
+  Click Connectors. A local setup page opens in your default browser.
+  Keep its private URL to yourself. GitHub uses the official GitHub CLI
+  and a browser code. The CLI can request broader access than the read
+  tools included here. For Gmail, Calendar or Drive, first follow the
+  Google setup steps to enable the APIs you need and import a Desktop
+  OAuth client JSON from your own Google Cloud project. Then sign in
+  for each service. Organization policies may require admin approval.
+
+  Built-in tools only read data and ask before use by default. Tool
+  results can reach your selected AI provider. Windows protects local
+  Google secrets with DPAPI. GitHub CLI manages its own sign-in.
+  Only add trusted external MCP servers. They have their own permissions
+  and may offer write actions. Check their status and sign in via /mcp.
+
+  Connections register in global OpenCode settings. Reload configuration
+  or restart the app after setup. If you move the app, open Setup help
+  and choose Register this folder. Keep the Browser folder, gh.exe and
+  Wazi Connect.exe beside the app. Editable code is in the Source ZIP.
+
+Egress router (optional)
+  In the titlebar (top right), choose Egress. Routing sends this app's AI
+  requests through Cloudflare WARP's local proxy on 127.0.0.1:40000; the rest
+  of this PC is unaffected. Turning Routing on or off restarts the local
+  engine so new requests use the new route. If WARP is missing, Install
+  Cloudflare WARP downloads the official installer inside Wazi, verifies
+  Cloudflare's signature, and installs it after the Windows admin prompt.
+  Declining the prompt changes nothing.
+  Rotate IP requests a fresh WARP registration and waits until your egress
+  address actually changes. With Auto-rotate on (and Routing on), Wazi does
+  that automatically when the free-tier limit is hit - no need to open this
+  dialog. A successful rotation (manual or automatic) clears the saved
+  free-tier limit and restarts the local engine so the next request uses the
+  fresh quota. It also clears the saved free sign-in only (your other
+  providers stay signed in; a backup is kept under
+  %APPDATA%\wazi-code\backups\). Each rotation tries up to three fresh
+  addresses; failed automatic attempts retry with growing backoff (up to
+  10 minutes), and if the free limit comes straight back after a rotation
+  the retries slow down the same way. If Cloudflare refuses new
+  registrations, Wazi reports it and waits before trying again.
+  Organization-managed WARP registrations are never rotated.
+
+New in 0.5
+  A new session opens on a clean backdrop with the Wazi Code header, a wide
+  composer, starter buttons and quick tools for Task guides, Free models and
+  Connect provider. Wallpapers are removed. Compact starter buttons show
+  descriptions on hover. Chats use tighter spacing and the prompt editor
+  has larger text and more room. Entering a prompt still plays the launch
+  and timeline transition, including in CPU compatibility mode.
+
+  If a website asks for verification, take over manually. The agent pauses
+  on recognized traffic warnings. Avoid repeated attempts. A site can
+  still block access. For crashes, keep the error and time of occurrence.
+  Desktop logs are under %LOCALAPPDATA%\wazi-code\Logs.
+
+  To compile from source, extract the separate source ZIP or the one
+  under Source. See LOCAL-BUILD.txt, then launch Run-Wazi.cmd.

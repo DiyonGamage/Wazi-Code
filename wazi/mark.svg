@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<title>Wazi Code</title>
+<defs>
+<linearGradient id="bg" x2=".35" y2="1"><stop stop-color="#363c51"/><stop offset="1" stop-color="#0e111b"/></linearGradient>
+<linearGradient id="ice" x1=".3" x2=".8" y2=".9"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#9ed1f5"/></linearGradient>
+<linearGradient id="edge" x2=".2" y2="1"><stop stop-color="#a7ccff"/><stop offset="1" stop-color="#5463c7"/></linearGradient>
+</defs>
+<rect x="7" y="7" width="498" height="498" rx="133" fill="url(#bg)" stroke="#505668" stroke-width="6"/>
+<path d="M60 154Q55 139 71 139H107Q130 139 138 161L199 327L171 371Q154 371 145 347Z" fill="url(#edge)"/>
+<path d="M222 175L270 142L341 326L312 371Q296 371 286 347Z" fill="url(#edge)"/>
+<path d="M155 362L225 166Q234 139 263 139H290L218 343Q208 371 181 371H170Q160 371 155 362Z" fill="url(#ice)"/>
+<path d="M296 362L367 166Q376 139 407 139H448L364 345Q353 371 326 371H313Q302 371 296 362Z" fill="url(#ice)"/>
+</svg>

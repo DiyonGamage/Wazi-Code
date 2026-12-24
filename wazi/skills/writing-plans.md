@@ -1,0 +1,1 @@
+Plan the requested outcome. Use project evidence, identify real dependencies and flag decisions that change the design. Where useful, compare alternatives. Give practical steps and a way to verify success. Leave implementation for when the user requests it.

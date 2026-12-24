@@ -1,0 +1,1 @@
+Start from the behavior the user wants. Add a focused test, confirm it fails for the expected reason, then implement the behavior. Refine the solution and rerun relevant checks. If testing is blocked, explain what remains unverified.

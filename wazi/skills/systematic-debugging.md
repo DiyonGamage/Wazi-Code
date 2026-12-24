@@ -1,0 +1,1 @@
+Reproduce or characterize the failure. Trace its cause using the strongest available evidence. Test the most informative hypothesis first and revise it if contradicted. When asked to fix it, verify the original failure and check for regressions.

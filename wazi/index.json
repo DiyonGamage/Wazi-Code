@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "app": "opencode-rune",
+  "artifact": "browser-engine",
+  "channel": "stable",
+  "sequence": 36,
+  "published_at": "2026-12-12T05:00:40Z",
+  "release": {
+    "version": "158.0.7-58",
+    "rollout_percent": 100,
+    "targets": {
+      "windows-x64": {
+        "url": "engine.tar.zst",
+        "size": 151061324,
+        "sha256": "9740af60994bc837d44d85633caedbd0561598cd2e688b31bdc5a34cf5caf254"
+      }
+    },
+    "distributions": [
+      {
+        "kind": "direct"
+      }
+    ],
+    "notes_url": "https://github.com/anomalyco/opencode-rune/commit/dff4124c2dc9ca335f91b05234a4f1c92a24dbbb",
+    "revoked_versions": []
+  }
+}

@@ -1,0 +1,1 @@
+Check the result against the user's acceptance criteria. Inspect relevant changes and run the most informative available checks. Report observed outcomes, failures and material gaps. Distinguish direct evidence from inference.

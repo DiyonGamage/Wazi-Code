@@ -1,0 +1,1 @@
+For every coding task, first check the project's conventions. Keep changes focused, avoid unnecessary dependencies, and briefly explain any trade-off. Run relevant checks before finishing. If something cannot be verified locally, say so.

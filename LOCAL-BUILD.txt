@@ -1,0 +1,25 @@
+Wazi Code 0.5.0   /   Build on Windows x64
+
+Extract the entire source ZIP to a short writable path such as C:\src\Wazi.
+Keep the hidden .cargo folder and the other source files together.
+Use the portable Windows ZIP instead if you don't want development tools.
+
+Install once
+  Visual Studio Build Tools with Desktop development with C++ and Windows SDK
+  Git for Windows, Rust via rustup (MSVC), Go 1.24.5+, Node.js 22+
+  Windows PowerShell 5.1 or later
+
+Run-Wazi.cmd builds and launches the app. Keep internet access available.
+Rustup reads rust-toolchain.toml. The build downloads dependencies including
+the terminal library, Chromium bundle, GitHub CLI and OpenCode CLI. Allow
+several GB of disk space. Downloaded components are not built locally.
+The first compile may take a long time. Subsequent launches reuse the build.
+
+After editing code, close Wazi and run this in Command Prompt in the source folder
+  Run-Wazi.cmd rebuild
+
+Output is in target\Wazi Code. If PowerShell policy blocks scripts, use a
+trusted development environment where local scripts are permitted. Do not
+turn off Windows security. This independent release is unsigned. A local
+compile does not guarantee SmartScreen approval. For a system stop error,
+record the Windows stop code before attempting further diagnosis.

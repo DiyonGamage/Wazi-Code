@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connectors · Wazi Code</title>
+<style>
+:root{color-scheme:light dark;--bg:#fbfbfc;--paper:white;--text:#1c1e22;--sub:#686e77;--line:#e4e6ea;--wash:#eff1f4;--ok:#127452;--accent:#355e90}
+@media(prefers-color-scheme:dark){:root{--bg:#151619;--paper:#1d1f23;--text:#f5f6f7;--sub:#abb0bc;--line:#33363d;--wash:#292c31;--ok:#78d9af;--accent:#a2caff}}
+*{box-sizing:border-box}body{font:14px/1.5 Inter,"Segoe UI",system-ui,sans-serif;letter-spacing:-.15px;color:var(--text);background:var(--bg);margin:0}
+main{max-width:854px;margin:auto;padding:26px 28px 68px}header,.line,.item,.actions,nav{display:flex;align-items:center;gap:10px}header{margin-bottom:45px}header b{font-size:15px}
+.brand{display:grid;place-items:center;width:31px;height:31px;font-size:21px;font-weight:900;letter-spacing:-2px;padding-right:2px;border-radius:9px;color:#1b2531;background:linear-gradient(#fff,#dce5ef);border:1px solid #d3dae4}
+small,.hint,p{font-size:13px;color:var(--sub)}.fill{flex:1;min-width:0}h1,h2,p{margin:0}h1{font-size:30px;letter-spacing:-1.2px;font-weight:600}h2{font-size:20px;letter-spacing:-.6px}.lead{margin:5px 0 24px;font-size:14px}
+button,input,select{font:inherit;color:inherit;outline-offset:3px}button,select{background:var(--wash);border:1px solid transparent;border-radius:8px;padding:7px 13px;font-size:13px;font-weight:550;cursor:pointer}
+button:hover{border-color:var(--sub)}button:disabled{opacity:.6;cursor:wait}.primary{color:var(--paper);background:var(--text)}.quiet{background:none;color:var(--sub)}.green{color:var(--ok)}nav{margin:0 0 17px;gap:3px;flex-wrap:wrap}nav button{padding:7px 11px}nav .on{background:var(--text);color:var(--paper)}
+input{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:10px 13px;min-width:0;width:100%}input[type=search]{width:226px;margin-left:auto}
+#list{background:var(--paper);border:1px solid var(--line);border-radius:16px;overflow:hidden}.item{gap:15px;padding:17px 18px;min-height:80px}.item+.item{border-top:1px solid var(--line)}.item b,.item p,code{overflow-wrap:anywhere}.icon{display:grid;place-items:center;width:39px;height:39px;border-radius:12px;background:var(--wash);font-weight:650;font-size:16px;letter-spacing:-.8px}.item b{font-weight:600}.item p{margin-top:2px}
+a,.info{color:var(--accent)}a{text-underline-offset:3px}footer{padding:18px 4px}dialog{max-width:min(470px,94vw);width:100%;border:1px solid var(--line);background:var(--paper);color:inherit;padding:24px;border-radius:18px;box-shadow:0 22px 75px #0002}dialog::backdrop{background:#1116;backdrop-filter:blur(2px)}dialog p,dialog .line,dialog input,dialog details{margin:12px 0}dialog .actions{justify-content:flex-end;margin-top:22px}li{margin-bottom:8px}ol{padding-left:21px;font-size:13px}code{font:12px/1.5 ui-monospace,monospace}summary{cursor:pointer;font-weight:550}.tool{padding:10px 0;border-bottom:1px solid var(--line)}#notice{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);border-radius:10px;background:var(--text);color:var(--paper);padding:12px 18px;max-width:90%}#notice:empty{display:none}
+@media(max-width:640px){main{padding:18px 13px}header{margin-bottom:26px}input[type=search]{width:100%;margin-top:8px}.item{gap:8px;padding:14px 10px}.icon{display:none}.item button{padding:6px 8px}.item b{display:block}.item .hint{margin:0}header small{display:none}}
+nav{flex-wrap:wrap}.item b{overflow-wrap:anywhere}.item .line{flex-wrap:wrap}.item a{font-weight:600}.item small{display:block;margin-top:4px}.tpl{align-items:flex-start}.tpl button{align-self:center;white-space:nowrap}.tpl p,.tpl a{overflow-wrap:anywhere}@media(max-width:500px){.tpl{flex-wrap:wrap}.tpl .fill{min-width:100%}nav{gap:3px}nav button{padding:6px}}
+</style>
+<main>
+<header><svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 512 512">
+<title>Wazi Code</title>
+<defs>
+<linearGradient id="bg" x2=".35" y2="1"><stop stop-color="#363c51"/><stop offset="1" stop-color="#0e111b"/></linearGradient>
+<linearGradient id="ice" x1=".3" x2=".8" y2=".9"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#9ed1f5"/></linearGradient>
+<linearGradient id="edge" x2=".2" y2="1"><stop stop-color="#a7ccff"/><stop offset="1" stop-color="#5463c7"/></linearGradient>
+</defs>
+<rect x="7" y="7" width="498" height="498" rx="133" fill="url(#bg)" stroke="#505668" stroke-width="6"/>
+<path d="M60 154Q55 139 71 139H107Q130 139 138 161L199 327L171 371Q154 371 145 347Z" fill="url(#edge)"/>
+<path d="M222 175L270 142L341 326L312 371Q296 371 286 347Z" fill="url(#edge)"/>
+<path d="M155 362L225 166Q234 139 263 139H290L218 343Q208 371 181 371H170Q160 371 155 362Z" fill="url(#ice)"/>
+<path d="M296 362L367 166Q376 139 407 139H448L364 345Q353 371 326 371H313Q302 371 296 362Z" fill="url(#ice)"/>
+</svg>
+<b>Wazi Code</b><small> / &nbsp; Connectors</small><span class="fill"></span><button class="quiet" id="guide">Setup help</button><button id="quit">Done</button></header>
+<h1>Connectors</h1><p class="lead">Choose what Wazi can read. You control access to each built-in tool.</p>
+<nav><button id="apps">Apps</button><button id="linked">Connected</button><button id="market">MCP directory</button><button id="templates">Templates</button><input type="search" id="find" placeholder="Search connectors" aria-label="Search connectors"></nav>
+<section id="list" aria-live="polite"></section><footer class="hint" id="foot"></footer>
+<p style="text-align:center;margin-top:14px"><small>Wazi Code · Created by zyfex : Lfr studios</small></p>
+</main><dialog id="modal"></dialog><div id="notice" role="status"></div>
+<script>
+const $=id=>document.getElementById(id),key=location.hash.slice(1)||sessionStorage.getItem("key")
+if(key)sessionStorage.setItem("key",key)
+history.replaceState(null,"","/")
+const el=(tag,txt,cls)=>{let n=document.createElement(tag);if(txt!=null)n.textContent=txt;if(cls)n.className=cls;return n}
+const btn=(title,fn,cls)=>{let b=el('button',title,cls);b.onclick=()=>Promise.resolve().then(()=>fn(b)).catch(e=>say(e.message));return b}
+function ext(name,url){const a=el("a",name);a.href=url;a.target="_blank";a.rel="noopener noreferrer";return a}
+let checked=new Set(),timer,mode="apps",state,results=[],last="",status="",q="",refreshing=false
+function say(t){$('notice').textContent=t;clearTimeout(timer);timer=setTimeout(()=>$('notice').textContent="",6500)}
+async function api(action,app="",data="",tool=""){
+ const r=await fetch("/api",{method:"POST",headers:{"Content-Type":"application/json","X-Wazi":key},body:JSON.stringify({action,app,data,tool})})
+ if(!r.ok)throw Error("Reopen Connectors in Wazi.")
+ const o=await r.json();if(o.error)throw Error(o.error);return o
+}
+const local=[
+ ["github","GitHub","Find templates, read project guides and review pull requests.","GH"],
+ ["gmail","Gmail","Search conversations and read individual messages.","M"],
+ ["drive","Google Drive","Find files and read Google Docs.","D"],
+ ["calendar","Google Calendar","Search upcoming events on your primary calendar.","31"]]
+const more=[["notion","Notion","Pages and workspaces","N"],["linear","Linear","Issues and project updates","L"],["slack","Slack","Workspace conversations","S"],["figma","Figma","Design files and components","F"],["sentry","Sentry","Errors and performance reports","Se"]]
+function popup(title,parts,buttons=[]){
+ const m=$("modal");m.replaceChildren(el("h2",title),...parts);let actions=el("div",null,"actions");actions.append(btn("Close",()=>m.close(),"quiet"),...buttons);m.append(actions);if(!m.open)m.showModal()
+}
+function done(){ $("modal").close();refresh() }
+function google(id,name){
+ const instructions=el("details");instructions.open=!state.configured;instructions.append(el("summary","Set up a Google desktop client"))
+ const steps=el("ol")
+ const add=(...parts)=>{let l=el("li");l.append(...parts);steps.append(l)}
+ add("Create or select a project in ",ext("Google Cloud","https://console.cloud.google.com/projectcreate"),".")
+ add("Enable ",ext("Gmail","https://console.cloud.google.com/apis/library/gmail.googleapis.com"),", ",ext("Drive","https://console.cloud.google.com/apis/library/drive.googleapis.com")," or ",ext("Calendar","https://console.cloud.google.com/apis/library/calendar-json.googleapis.com")," for the services you want.")
+ add("Configure ",ext("Google Auth Platform","https://console.cloud.google.com/auth/overview")," and add yourself under Audience → Test users if needed.")
+ add("Create a ",ext("Desktop app client","https://console.cloud.google.com/auth/clients/create")," and download its JSON. Use the same client for all three apps.")
+ instructions.append(steps)
+ const input=el("input");input.type="file";input.accept=".json,application/json";input.setAttribute("aria-label","Desktop client JSON")
+ const parts=[el("p","Wazi requests read-only access to "+name+". Your Windows account protects the client and refresh token. Connecting registers Wazi tools globally in OpenCode."),instructions,el("p",state.configured?"Client saved. You can continue without choosing a file.":"Choose your client JSON once. Never paste it into a chat."),input]
+ popup("Connect "+name,parts,[btn("Continue with Google",async b=>{
+ const f=input.files[0];if(f&&f.size>32000)throw Error("Choose a desktop client JSON under 32 KB.")
+ b.disabled=true;try{const res=await api("link",id,f?await f.text():"");done();let a=ext("Open Google sign-in",res.url);popup("Sign in with Google",[el("p","Finish in the new tab, then return here to check the connection."),a]);a.click()}finally{b.disabled=false}
+ },"primary")])
+}
+function github(){popup("Connect GitHub",[el("p","Wazi uses the active GitHub CLI account or starts GitHub device sign-in. Connecting registers Wazi tools globally in OpenCode. The official CLI requests broader repository access than Wazi’s four read-only tools use."),el("p","Approve only a code shown here. GitHub CLI manages the login separately and may store it in its config file if Windows credential storage is unavailable.")],[btn("Continue with GitHub",async()=>{await api("link","github");done()},"primary")])}
+function manage(id,name){
+ const parts=[el("p","Choose which reads can return data to OpenCode and your model. Changes take effect on the next call. Reload configuration to refresh the visible tools.")]
+ for(const t of state.tools.filter(x=>x.App==id)){
+ let line=el("div",null,"line tool"),sel=el("select");sel.setAttribute("aria-label",t.Desc)
+ for(let [v,l] of [["ask","Ask each time"],["allow","Always allow"],["off","Off"]])sel.add(new Option(l,v))
+ sel.value=state.accounts[id].grants?.[t.Name]||"ask"
+ sel.onchange=async()=>{try{await api("grant",id,sel.value,t.Name);await refresh();say("Permission saved")}catch(e){say(e.message);sel.value=state.accounts[id].grants?.[t.Name]||"ask"}}
+ line.append(el("span",t.Desc,"fill"),sel);parts.push(line)
+ }
+ parts.push(el("p","Disconnect removes local access. Revoke provider consent separately in your account settings. GitHub CLI stays signed in."))
+ popup(name,parts,[btn("Disconnect",async()=>{await api("remove",id);done()}),btn("Check access",async()=>{await api("check",id);done()},"primary")])
+}
+function remote(id,name,url){
+ let added=state.remote[id];const field=el("input");field.placeholder="https://example.com/mcp";field.value=url||"";field.readOnly=!!url
+ popup(added?name:"Add "+name,[el("p","Third-party MCP server. Adding it changes your global OpenCode configuration. The server may offer write tools. Review its operator, permissions and access before connecting."),field,el("p","Use /mcp in Wazi to inspect live status or disable this server. Provider OAuth and administrator requirements vary.")],
+ [btn(added?"Start sign-in":"Add to OpenCode",async()=>{if(!field.value.startsWith("https://"))throw Error("Enter a valid HTTPS URL");await api(added?"auth":"remote",id,field.value);done()},"primary")])
+}
+function row(id,name,desc,icon,url){
+ const account=state.accounts[id],added=state.remote[id],busy=state.busy[id]
+ let r=el("article",null,"item"),body=el("div",null,"fill")
+ const healthy=account&&state.notes[id]?.startsWith("Verified")
+ body.append(el("b",name),el("small",account?(healthy?"   ✓ ":"   ")+account.login:added?"   Added":url?"   MCP":"",healthy?"green":"hint"),el("p",desc))
+ if(state.notes[id])body.append(el("small",state.notes[id],healthy?"green":"info"))
+ if(added)body.append(el("p","Check live status in /mcp"))
+ if(id=="github"&&state.code){let line=el("div",null,"line");line.append(el("code",state.code),ext("Open GitHub","https://github.com/login/device"));body.append(line)}
+ let action=btn(busy?"Waiting…":account?"Manage":added?"Details":url?"Add":"Connect",()=>account?manage(id,name):url?remote(id,name,url):id=="github"?github():google(id,name))
+ action.disabled=!!busy;r.append(el("span",icon,"icon"),body,action);return r
+}
+const starters=[
+ ["vitejs/vite","/tree/main/packages/create-vite/template-react-ts","A small React app with Vite and TypeScript."],
+ ["vercel/next.js","/tree/canary/examples/with-supabase","Next.js with Supabase authentication."],
+ ["fastapi/full-stack-fastapi-template","","Python API, PostgreSQL and a React client."],
+ ["electron-react-boilerplate/electron-react-boilerplate","","Electron desktop app with React and TypeScript."],
+].map(([name,path,description])=>({name,url:"https://github.com/"+name+path,description}))
+function gallery(l,f){
+ const items=status?results:starters.filter(r=>(r.name+" "+r.description).toLowerCase().includes(q.toLowerCase()))
+ for(const r of items){
+  const article=el("article",null,"item tpl"),d=el("div",null,"fill")
+  d.append(ext(r.name,r.url),el("p",(r.description||"").slice(0,170)))
+  if(r.license)d.append(el("small",[r.language,r.license,r.stars+" stars",r.lastPush&&"Updated "+r.lastPush].filter(Boolean).join(" · ")))
+  const prompt="Review this GitHub starter for my project. "+r.url+"\nCheck its license, dependencies and suitability. Explain what you would reuse and wait for my approval before downloading, writing files or running anything."
+  article.append(d,btn("Copy prompt",async b=>{
+   try{await navigator.clipboard.writeText(prompt);b.textContent="Copied";setTimeout(()=>b.textContent="Copy prompt",1800)}
+   catch{let box=el("textarea");box.value=prompt;box.rows=7;box.style.width="100%";popup("Copy into Wazi",[box]);box.select()}
+  }))
+  l.append(article)
+ }
+ if(!items.length)l.append(el("p",status||"No local matches. Search GitHub for more starters.","item"))
+ const actions=el("div",null,"line")
+ const b=btn("Search GitHub",templateSearch,"primary");b.disabled=status==="Searching…"
+ actions.append(b,ext("Open GitHub search","https://github.com/search?type=repositories&q="+encodeURIComponent(q+" template is:public archived:false")))
+ f.append(actions,el("p",items.length&&status?status:"Choose a project and paste the copied prompt in Wazi. Search sends only your keywords to GitHub. Check licensing before reuse."))
+}
+let request=0
+async function templateSearch(){
+ const id=++request,term=q
+ results=[];status="Searching…";render()
+ try{
+ const found=await api("templates","",term)
+ if(id!==request||mode!=="templates"||term!==q)return
+ results=found;status=found.length?"Public GitHub results. Review each license and the source before use.":"No templates found. Try a shorter query."
+ }catch(e){if(id!==request||mode!=="templates"||term!==q)return;status="GitHub search is unavailable. Try the direct link below or clear your search for local starters."}
+ render()
+}
+
+function render(){
+ if(!state)return
+ for(let k of ["apps","linked","market","templates"])$(k).className=k==mode?"on":"quiet"
+ const l=$("list"),f=$("foot");l.replaceChildren();f.replaceChildren()
+ document.querySelector("h1").textContent=mode==="templates"?"Project starters":"Connectors"
+ document.querySelector(".lead").textContent=mode==="templates"?"Explore a GitHub project or copy a review prompt into your chat.":"Choose what Wazi can read. You control access to each built-in tool."
+ $("find").placeholder=mode=="templates"?"Search templates":"Search connectors"
+ $("find").setAttribute("aria-label",$("find").placeholder)
+ if(mode=="templates"){gallery(l,f);return}
+ let items=mode=="apps"?local:mode=="market"?more:[...local,...more].filter(x=>state.accounts[x[0]])
+ if(mode=="market")for(let [id,url] of Object.entries(state.remote))if(!state.apps[id])items.push([id,new URL(url).hostname,url,"↗"])
+ for(let [id,n,d,i] of items)if((n+" "+d).toLowerCase().includes(q.toLowerCase()))l.append(row(id,n,d,i,state.apps[id]||state.remote[id]))
+ if(mode=="market"){
+ for(let r of results)l.append(row(r.id,r.name,r.desc.slice(0,95)+" · "+r.url,"↗",r.url))
+ const actions=el("div",null,"line");actions.append(btn("Search public registry",search,"primary"),btn("Add URL",()=>remote("custom_"+crypto.randomUUID().slice(0,12),"MCP server","")))
+ f.append(actions,el("p",status||"Search sends only the text above to the MCP Registry. Results are third-party HTTPS servers. Check their access in /mcp."))
+ }else f.append(el("p","Built-in tools start with Ask each time. After connecting, run Reload configuration in Wazi’s command palette, then check /mcp."))
+ if(!l.children.length)l.append(el("div",mode=="linked"?"No linked accounts yet. Choose Apps to get started.":"No matches. Try another name or search the registry.","item hint"))
+ if(state.notes.setup)f.append(el("small",state.notes.setup,"info"))
+}
+async function search(){let term=q;status="Searching…";render();try{let data=await api("registry","",q);if(term!==q||mode!=="market")return;results=data;status=results.length+" public HTTPS results. Check the domain before adding a server."}catch(e){status=e.message}render()}
+async function refresh(){if(refreshing)return;refreshing=true;try{const r=await api("status");let snap=JSON.stringify(r);if(snap!==last){last=snap;state=r;render()}
+ for(let id of Object.keys(r.accounts)){if(!checked.has(id)){checked.add(id);if(!r.notes[id]&&!r.busy[id])await api("check",id)}}}catch(e){say("Connectors session ended. Open it again in Wazi.")}finally{refreshing=false}}
+for(let k of ["apps","linked","market","templates"])$(k).onclick=()=>{request++;mode=k;q="";results=[];status="";$("find").value="";render()}
+$("find").oninput=e=>{q=e.target.value.trim();results=[];status="";render()}
+$("find").onkeydown=e=>{if(e.key=="Enter"&&mode=="market")search();else if(e.key=="Enter"&&mode=="templates")templateSearch()}
+$("guide").onclick=()=>popup("Using connectors",[el("p","Connect a service, then use Reload configuration in the Wazi command palette. Open /mcp to check the wazi_connect server. Restart Wazi if your model still cannot see its tools."),el("p","Connected lists built-in accounts. Remote servers appear in MCP directory. OpenCode manages their credentials and permissions."),el("p","Moved Wazi? Register the current folder again. This updates the global wazi_connect entry.")],[btn("Register this folder",async()=>{await api("register");done()})])
+$("quit").onclick=async()=>{await api("quit");clearInterval(poll);document.querySelector("main").replaceChildren(el("h2","Return to Wazi Code"),el("p","You can close this tab."))}
+refresh();const poll=setInterval(refresh,2200)
+</script></html>
