@@ -348,19 +348,71 @@ fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
     }
 }
 
-fn stop_engine() {
-    for image in ["bun.exe", "opencode-cli.exe", "opencode.exe"] {
-        let mut cmd = Command::new("taskkill.exe");
-        cmd.args(["/F", "/T", "/IM", image])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.status();
+/// Stops only Wazi's own private bundled engine: reads the PID from Wazi's isolated engine
+/// registration, confirms the process image is an engine binary, and kills that process tree.
+/// Other apps' OpenCode engines (shared global registration) are never touched.
+fn stop_engine() -> bool {
+    let Some(root) = crate::dirs::engine_root() else { return false };
+    let service = root.join("state").join("opencode").join("service.json");
+    let Ok(text) = std::fs::read_to_string(&service) else { return false };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else { return false };
+    let Some(pid) = value
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0 && *pid != std::process::id())
+    else {
+        return false;
+    };
+    let Some(image) = process_image(pid) else { return false };
+    let name = image.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    if !matches!(name.as_str(), "opencode-cli.exe" | "opencode.exe" | "bun.exe") {
+        return false;
     }
+    let mut cmd = Command::new("taskkill.exe");
+    cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd.status().is_ok_and(|status| status.success())
+}
+
+#[allow(unsafe_code)]
+fn process_image(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: opens a query handle for the given PID, asks Windows to write the image path into
+    // the stack buffer with its length, and closes the handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
+    let prefs = wazi_router::load_prefs();
+    match prefs.backend {
+        wazi_router::Backend::Warp => reset_warp(con, cfg, probe),
+        wazi_router::Backend::Tor => reset_tor(con, probe, &prefs),
+        wazi_router::Backend::Proxy | wazi_router::Backend::WireGuard => {
+            reset_verify_only(con, probe, &prefs)
+        }
+    }
+}
+
+fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     con.step("looking for the Cloudflare WARP client...");
     let mut cli = cfg.warp_cli.clone().filter(|path| path.is_file());
     if cli.is_none() {
@@ -368,11 +420,11 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     }
 
     let current_route = wazi_router::current_route(cli.as_deref());
-    if let Route::Proxy(port) = current_route {
+    if let Route::Proxy(port) = &current_route {
         con.step(format!("WARP is in local proxy mode; using 127.0.0.1:{port} for network checks."));
     }
     let mut last_known_ip = match wazi_router::probe_route(
-        current_route,
+        current_route.clone(),
         Instant::now() + Duration::from_secs(8),
         Duration::from_secs(3),
     ) {
@@ -392,7 +444,7 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     };
 
     con.step("checking whether free usage still works on the current address...");
-    let current_usage = confirm_usage(con, probe, current_route);
+    let current_usage = confirm_usage(con, probe, current_route.clone());
     if current_usage == Usage::Works {
         con.ok("free usage works here, so the address stays.");
         purge_identity(con);
@@ -460,11 +512,11 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
             };
         }
     };
-    if let Route::Proxy(port) = route {
+    if let Route::Proxy(port) = &route {
         con.step(format!("checking the current address through 127.0.0.1:{port}..."));
     }
 
-    let before_ip = match wazi_router::probe_route(route, Instant::now() + Duration::from_secs(8), Duration::from_secs(3)) {
+    let before_ip = match wazi_router::probe_route(route.clone(), Instant::now() + Duration::from_secs(8), Duration::from_secs(3)) {
         Ok(trace) if !trace.ip.is_empty() => trace.ip,
         _ => last_known_ip.clone(),
     };
@@ -473,7 +525,7 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     // than the one just checked directly. Give that address one check before rotating it away.
     if !before_ip.is_empty() && before_ip != last_known_ip {
         con.step("checking free usage on the connected WARP address...");
-        if confirm_usage(con, probe, route) == Usage::Works {
+        if confirm_usage(con, probe, route.clone()) == Usage::Works {
             con.ok("free usage works on this address.");
             purge_identity(con);
             return ResetOutcome {
@@ -508,10 +560,11 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
             continue;
         }
         refusals = 0;
-        let prepared = match route {
-            Route::Proxy(port) => wazi_router::configure_proxy_retry(&cli, port)
+        let prepared = match &route {
+            Route::Proxy(port) => wazi_router::configure_proxy_retry(&cli, *port)
                 .and_then(|()| wazi_router::connect_warp(&cli)),
             Route::Direct => wazi_router::connect_warp(&cli),
+            Route::Url(_) => Ok(()),
         };
         if let Err(err) = prepared {
             failure = format!("Cloudflare WARP connected registration could not be brought up: {err}");
@@ -519,7 +572,7 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
             continue;
         }
         con.step("waiting for the new address...");
-        let trace = match wazi_router::wait_new_address(route, &before, Duration::from_secs(30)) {
+        let trace = match wazi_router::wait_new_address(route.clone(), &before, Duration::from_secs(30)) {
             Ok(trace) => trace,
             Err(reason) => {
                 same_ip += 1;
@@ -540,7 +593,7 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         before = trace.ip.clone();
 
         con.step("checking free usage on the new address...");
-        match confirm_usage(con, probe, route) {
+        match confirm_usage(con, probe, route.clone()) {
             Usage::Works => {
                 con.ok("free usage works on this address.");
                 purge_identity(con);
@@ -572,6 +625,211 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         result: Err(failure),
         proxy_port,
         trusted_changed: 0,
+    }
+}
+
+/// Resets usage when routing through Tor: if the current exit works, just clears the saved
+/// free sign-in; otherwise requests new Tor circuits via the control port until free usage
+/// works on a fresh exit. Never touches Cloudflare WARP.
+fn reset_tor(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> ResetOutcome {
+    let tor_port = prefs.tor_port;
+    if !wazi_router::address_listening("127.0.0.1", tor_port) {
+        return ResetOutcome {
+            result: Err(format!(
+                "Tor is not listening on 127.0.0.1:{tor_port}. Start Tor (or Tor Browser) and try again."
+            )),
+            proxy_port: None,
+            trusted_changed: 0,
+        };
+    }
+    let bridge_port = match wazi_router::ensure_tor_bridge(tor_port) {
+        Ok(port) => port,
+        Err(err) => {
+            return ResetOutcome {
+                result: Err(err),
+                proxy_port: None,
+                trusted_changed: 0,
+            };
+        }
+    };
+    let route = Route::Proxy(bridge_port);
+    let before = match wazi_router::probe_route(
+        route.clone(),
+        Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(4),
+    ) {
+        Ok(trace) if !trace.ip.is_empty() => {
+            con.step(format!("current Tor exit address: {}.", trace.ip));
+            trace.ip
+        }
+        Ok(_) => {
+            con.step("could not read the current Tor exit address.");
+            String::new()
+        }
+        Err(err) => {
+            con.step(format!("could not read the current Tor exit address: {err}"));
+            String::new()
+        }
+    };
+
+    con.step("checking whether free usage works on the current Tor exit...");
+    if confirm_usage(con, probe, route.clone()) == Usage::Works {
+        con.ok("free usage works on this Tor exit, so it stays.");
+        purge_identity(con);
+        return ResetOutcome {
+            result: Ok(()),
+            proxy_port: None,
+            trusted_changed: 0,
+        };
+    }
+
+    let control_port = match tor_port {
+        9050 => 9051,
+        9150 => 9151,
+        other => other.saturating_add(1),
+    };
+    if !wazi_router::address_listening("127.0.0.1", control_port) {
+        return ResetOutcome {
+            result: Err(format!(
+                "This Tor exit is rate-limited, but Tor's control port 127.0.0.1:{control_port} is not open, so a new circuit cannot be requested. Enable ControlPort {control_port} in torrc (with cookie authentication or a control password in egress.json) and try again."
+            )),
+            proxy_port: None,
+            trusted_changed: 0,
+        };
+    }
+    let mut failure = "every new Tor exit was still rate-limited.".to_owned();
+    for attempt in 1..=3u32 {
+        if attempt > 1 {
+            sleep_ms(2_000);
+        }
+        con.step(format!("attempt {attempt} of 3: requesting a new Tor circuit..."));
+        if let Err(err) = wazi_egress::tor::newnym(control_port, &prefs.tor_password) {
+            con.step(format!("Tor's control port did not accept the circuit reset: {err}"));
+            failure = format!("Tor did not accept the circuit reset: {err}");
+            break;
+        }
+        sleep_ms(1_500);
+        con.step("waiting for a new Tor exit address...");
+        match wazi_router::wait_new_address_any(route.clone(), &before, Duration::from_secs(24)) {
+            Ok(trace) => {
+                if before.is_empty() {
+                    con.ok(format!("new Tor exit address: {}", trace.ip));
+                } else {
+                    con.ok(format!("new Tor exit address: {} (was {})", trace.ip, before));
+                }
+                con.step("checking free usage on the new Tor exit...");
+                match confirm_usage(con, probe, route.clone()) {
+                    Usage::Works => {
+                        con.ok("free usage works on this Tor exit.");
+                        purge_identity(con);
+                        return ResetOutcome {
+                            result: Ok(()),
+                            proxy_port: None,
+                            trusted_changed: 0,
+                        };
+                    }
+                    Usage::Limited => {
+                        failure = "every new Tor exit was still rate-limited.".to_owned();
+                        con.step("still rate-limited; rotating again...");
+                    }
+                    Usage::Unverified => {
+                        failure = "could not verify free usage with the bundled CLI.".to_owned();
+                        con.step("the usage check did not return a clear answer; rotating again...");
+                    }
+                }
+            }
+            Err(reason) => {
+                failure = format!("Tor rotated, but a new exit address could not be confirmed: {reason}.");
+                con.step("the exit address did not change.");
+            }
+        }
+    }
+    ResetOutcome {
+        result: Err(failure),
+        proxy_port: None,
+        trusted_changed: 0,
+    }
+}
+
+/// Resets usage when routing through a user proxy or WireGuard tunnel: checks free usage over
+/// the configured route, and if it works clears the saved free sign-in. Wazi does not rotate
+/// those routes (nor touch WARP); when limited it asks the user to change the exit.
+fn reset_verify_only(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> ResetOutcome {
+    let (route, label, hint) = match prefs.backend {
+        wazi_router::Backend::Proxy => {
+            let spec = match wazi_router::ProxySpec::parse(&prefs.proxy) {
+                Ok(spec) => spec,
+                Err(err) => {
+                    return ResetOutcome {
+                        result: Err(format!("The configured proxy is not valid: {err}")),
+                        proxy_port: None,
+                        trusted_changed: 0,
+                    };
+                }
+            };
+            if spec.is_socks() {
+                match wazi_router::ensure_socks_proxy_bridge(&spec) {
+                    Ok(port) => (
+                        Route::Proxy(port),
+                        format!("proxy {}", spec.redacted()),
+                        "Change the proxy exit (in the Egress router dialog) and try Reset usage again.",
+                    ),
+                    Err(err) => {
+                        return ResetOutcome {
+                            result: Err(err),
+                            proxy_port: None,
+                            trusted_changed: 0,
+                        };
+                    }
+                }
+            } else {
+                (
+                    Route::Url(spec.url()),
+                    format!("proxy {}", spec.redacted()),
+                    "Change the proxy exit (in the Egress router dialog) and try Reset usage again.",
+                )
+            }
+        }
+        _ => {
+            if let Err(err) = wazi_router::wireguard_ready(prefs) {
+                return ResetOutcome {
+                    result: Err(format!("WireGuard is not ready: {err}")),
+                    proxy_port: None,
+                    trusted_changed: 0,
+                };
+            }
+            (
+                Route::Direct,
+                "the WireGuard tunnel".to_owned(),
+                "Reconnect the WireGuard tunnel (or pick another endpoint) and try Reset usage again.",
+            )
+        }
+    };
+    con.step(format!("checking free usage through {label}..."));
+    match confirm_usage(con, probe, route) {
+        Usage::Works => {
+            con.ok(format!("free usage works through {label}."));
+            purge_identity(con);
+            ResetOutcome {
+                result: Ok(()),
+                proxy_port: None,
+                trusted_changed: 0,
+            }
+        }
+        Usage::Limited => ResetOutcome {
+            result: Err(format!(
+                "Free usage is rate-limited through {label}. Wazi does not rotate this backend automatically. {hint}"
+            )),
+            proxy_port: None,
+            trusted_changed: 0,
+        },
+        Usage::Unverified => ResetOutcome {
+            result: Err(format!(
+                "Could not verify free usage through {label} with the bundled CLI. Check the route in the Egress router dialog and try again."
+            )),
+            proxy_port: None,
+            trusted_changed: 0,
+        },
     }
 }
 
@@ -632,7 +890,7 @@ fn restore_warp(con: &mut Console, cli: Option<&Path>, fallback_port: u16) -> Op
 fn active_proxy_port(cli: Option<&Path>) -> Option<u16> {
     match wazi_router::current_route(cli) {
         Route::Proxy(port) => Some(port),
-        Route::Direct => None,
+        Route::Direct | Route::Url(_) => None,
     }
 }
 
@@ -659,7 +917,7 @@ fn confirm_usage(con: &mut Console, probe: &Path, route: Route) -> Usage {
     let mut unverified = false;
     let mut told_limited = false;
     for _ in 0..3 {
-        match test_usage(probe, route) {
+        match test_usage(probe, route.clone()) {
             Usage::Works => {
                 successes += 1;
                 if successes >= 2 {
@@ -699,34 +957,8 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Option<std::thread::J
 fn apply_cli_proxy_env(cmd: &mut Command, route: Route) {
     cmd.env_remove("WAZI_PROXY");
     match route {
-        Route::Proxy(port) => {
-            let proxy = format!("http://127.0.0.1:{port}");
-            for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-                cmd.env(key, &proxy);
-            }
-            cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
-            let mut parts: Vec<String> = Vec::new();
-            for key in ["NO_PROXY", "no_proxy"] {
-                if let Ok(value) = std::env::var(key) {
-                    for piece in value.split(',') {
-                        let piece = piece.trim();
-                        if !piece.is_empty()
-                            && piece != "*"
-                            && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece))
-                        {
-                            parts.push(piece.to_owned());
-                        }
-                    }
-                }
-            }
-            for loopback in ["127.0.0.1", "localhost", "::1"] {
-                if !parts.iter().any(|part| part.eq_ignore_ascii_case(loopback)) {
-                    parts.push(loopback.to_owned());
-                }
-            }
-            let joined = parts.join(",");
-            cmd.env("NO_PROXY", &joined).env("no_proxy", &joined);
-        }
+        Route::Proxy(port) => set_cli_proxy(cmd, format!("http://127.0.0.1:{port}")),
+        Route::Url(url) => set_cli_proxy(cmd, url),
         Route::Direct => {
             for key in [
                 "ALL_PROXY",
@@ -742,6 +974,34 @@ fn apply_cli_proxy_env(cmd: &mut Command, route: Route) {
             }
         }
     }
+}
+
+fn set_cli_proxy(cmd: &mut Command, proxy: String) {
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        cmd.env(key, &proxy);
+    }
+    cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(value) = std::env::var(key) {
+            for piece in value.split(',') {
+                let piece = piece.trim();
+                if !piece.is_empty()
+                    && piece != "*"
+                    && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece))
+                {
+                    parts.push(piece.to_owned());
+                }
+            }
+        }
+    }
+    for loopback in ["127.0.0.1", "localhost", "::1"] {
+        if !parts.iter().any(|part| part.eq_ignore_ascii_case(loopback)) {
+            parts.push(loopback.to_owned());
+        }
+    }
+    let joined = parts.join(",");
+    cmd.env("NO_PROXY", &joined).env("no_proxy", &joined);
 }
 
 /// Runs `opencode-cli run --standalone` on a throwaway profile so no saved sign-in, config or

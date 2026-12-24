@@ -124,6 +124,9 @@ rune-mac.workspace = true
 rune-notify.workspace = true
 rune-psychoscript = { workspace = true, default-features = false, features = ["runtime", "compiler", "serde"] }
 ureq = { workspace = true, features = ["rustls"] }
+# Zero-dependency egress helpers: proxy URL parsing, the loopback SOCKS5 bridge, WireGuard
+# config validation and the Tor control-port client used by the Egress router.
+wazi-egress = { path = "../../crates/wazi-egress" }
 # The build's identity everywhere; its install, uninstall and update registration on Windows.
 win-install = { path = "../../crates/win-install" }
 

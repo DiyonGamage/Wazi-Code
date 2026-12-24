@@ -3207,6 +3207,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wazi-egress",
  "web-sys",
  "win-install",
  "windows-sys 0.61.2",
@@ -7138,6 +7139,10 @@ dependencies = [
  "once_cell",
  "pkg-config",
 ]
+
+[[package]]
+name = "wazi-egress"
+version = "0.1.0"
 
 [[package]]
 name = "web-sys"

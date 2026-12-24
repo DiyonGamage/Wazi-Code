@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use super::{Job, Msg, Outcome, Report, load_prefs};
+use super::{Backend, Job, Msg, Outcome, Prefs, ProxySpec, Report, load_prefs};
 
 const GA_URL: &str = "https://downloads.cloudflareclient.com/v1/download/windows/ga";
 const MSI_NAME: &str = "wazi-cloudflare-warp.msi";
@@ -16,12 +16,27 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub(super) fn run_job(job: Job, step: &dyn Fn(Msg)) -> Outcome {
+pub(super) fn run_job(job: Job, prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
     match job {
-        Job::Status => job_status(step),
-        Job::Rotate { .. } => job_rotate(step),
-        Job::Install => job_install(step),
-        Job::Enable => job_enable(step),
+        Job::Status => job_status(prefs, step),
+        Job::Rotate { .. } => job_rotate(prefs, step),
+        Job::Install => job_install(prefs, step),
+        Job::Enable => job_enable(prefs, step),
+        Job::Deactivate { restore_trusted, wireguard } => {
+            job_deactivate(&prefs, step, restore_trusted, wireguard)
+        }
+    }
+}
+
+fn fail_outcome(summary: impl Into<String>, report: Option<Report>) -> Outcome {
+    Outcome {
+        ok: false,
+        summary: summary.into(),
+        report,
+        restart_engine: false,
+        enable_routing: false,
+        trusted_changed: 0,
+        wireguard: None,
     }
 }
 
@@ -257,6 +272,11 @@ impl Trace {
     pub(crate) fn is_warp(&self) -> bool {
         trace_ok(&self.ip, &self.warp)
     }
+
+    /// Any complete Cloudflare trace: the probe reached the internet and Cloudflare answered.
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.ip.is_empty() && !self.warp.is_empty()
+    }
 }
 
 fn trace_ok(ip: &str, warp: &str) -> bool {
@@ -297,26 +317,35 @@ fn sentence(text: &str) -> String {
 
 /// Which way a probe leaves this machine: through WARP's local proxy or directly (where WARP in
 /// a system-wide mode still carries the traffic, confirmed by the trace's `warp=` field).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
+    /// Loopback HTTP proxy (WARP's local proxy or Wazi's SOCKS bridge).
     Proxy(u16),
+    /// Direct connection (or system-wide WireGuard tunnel).
     Direct,
+    /// External HTTP(S) proxy URL (may embed credentials; never print it raw).
+    Url(String),
 }
 
 /// First choice: probe in-process with ureq. With a proxy this works even when `curl.exe` is
 /// missing or inherited proxy variables point somewhere else; `Direct` clears any proxy.
-fn probe_ureq(route: Route, timeout: Duration) -> Result<Trace, String> {
+fn probe_ureq(route: &Route, timeout: Duration) -> Result<Trace, String> {
     let base = net_trust::agent_config()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(0);
-    let config = match route {
-        Route::Proxy(port) => {
-            let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{port}"))
-                .map_err(|err| format!("invalid local proxy address: {}", brief(&err.to_string())))?;
+    let proxy_url = match route {
+        Route::Proxy(port) => Some(format!("http://127.0.0.1:{port}")),
+        Route::Url(url) => Some(url.clone()),
+        Route::Direct => None,
+    };
+    let config = match proxy_url {
+        Some(url) => {
+            let proxy = ureq::Proxy::new(&url)
+                .map_err(|err| format!("invalid proxy address: {}", brief(&err.to_string())))?;
             base.proxy(Some(proxy))
         }
-        Route::Direct => base.proxy(None),
+        None => base.proxy(None),
     };
     let agent = net_trust::build_agent(config.build());
     let mut response = agent
@@ -367,7 +396,7 @@ fn with_stderr(reason: String, stderr: &str) -> String {
 
 /// Fallback probe through curl, with every inherited proxy variable removed so only `-x` is used
 /// (or nothing at all for a direct probe).
-fn probe_curl(route: Route, scheme: &str, timeout: Duration) -> Result<Trace, String> {
+fn probe_curl(route: &Route, scheme: &str, timeout: Duration) -> Result<Trace, String> {
     let secs = timeout.as_secs_f64().ceil().clamp(1.0, 30.0) as u64;
     let mut command = hidden_command(curl_program());
     for key in [
@@ -390,13 +419,20 @@ fn probe_curl(route: Route, scheme: &str, timeout: Duration) -> Result<Trace, St
         secs.min(4).to_string(),
         "--noproxy".into(),
         match route {
-            Route::Proxy(_) => String::new(),
+            Route::Proxy(_) | Route::Url(_) => String::new(),
             Route::Direct => "*".into(),
         },
     ];
-    if let Route::Proxy(port) = route {
-        args.push("-x".into());
-        args.push(format!("{scheme}://127.0.0.1:{port}"));
+    match route {
+        Route::Proxy(port) => {
+            args.push("-x".into());
+            args.push(format!("{scheme}://127.0.0.1:{port}"));
+        }
+        Route::Url(url) => {
+            args.push("-x".into());
+            args.push(url.clone());
+        }
+        Route::Direct => {}
     }
     args.extend([
         "-H".into(),
@@ -451,18 +487,19 @@ fn attempt_timeout(deadline: Instant, max_each: Duration) -> Option<Duration> {
 pub(crate) fn probe_route(route: Route, deadline: Instant, max_each: Duration) -> Result<Trace, String> {
     let mut failures: Vec<String> = Vec::new();
     if let Some(timeout) = attempt_timeout(deadline, max_each) {
-        match probe_ureq(route, timeout) {
+        match probe_ureq(&route, timeout) {
             Ok(trace) => return Ok(trace),
             Err(err) => failures.push(format!("built-in HTTP client: {err}")),
         }
     }
     let curls: &[(&str, &str)] = match route {
         Route::Proxy(_) => &[("http", "curl over HTTP proxy"), ("socks5h", "curl over SOCKS5 proxy")],
+        Route::Url(_) => &[("", "curl over the configured proxy")],
         Route::Direct => &[("", "curl direct")],
     };
     for &(scheme, label) in curls {
         if let Some(timeout) = attempt_timeout(deadline, max_each) {
-            match probe_curl(route, scheme, timeout) {
+            match probe_curl(&route, scheme, timeout) {
                 Ok(trace) => return Ok(trace),
                 Err(err) => failures.push(format!("{label}: {err}")),
             }
@@ -484,26 +521,41 @@ impl Verdict {
     pub(crate) fn route_ok(&self) -> bool {
         self.trace.is_warp()
     }
+
+    /// True when the probe reached the internet through the configured route (WARP not required).
+    pub(crate) fn complete_ok(&self) -> bool {
+        self.trace.is_complete()
+    }
 }
 
 /// Keeps probing until the route is confirmed through WARP or the budget runs out, so a WARP
 /// client that has just connected but has not finished setting up its tunnel gets time to settle.
 pub(crate) fn verify_route(route: Route, budget: Duration, max_each: Duration) -> Verdict {
+    verify_with(route, budget, max_each, true)
+}
+
+/// Keeps probing until any complete Cloudflare trace comes back through the route.
+pub(crate) fn verify_route_any(route: Route, budget: Duration, max_each: Duration) -> Verdict {
+    verify_with(route, budget, max_each, false)
+}
+
+fn verify_with(route: Route, budget: Duration, max_each: Duration, require_warp: bool) -> Verdict {
     let deadline = Instant::now() + budget;
     let mut trace = Trace::default();
     let mut detail;
     loop {
-        match probe_route(route, deadline, max_each) {
+        match probe_route(route.clone(), deadline, max_each) {
             Ok(found) => {
-                if found.is_warp() {
-                    return Verdict {
-                        trace: found,
-                        detail: String::new(),
-                    };
+                if found.is_complete() && (!require_warp || found.is_warp()) {
+                    return Verdict { trace: found, detail: String::new() };
                 }
                 detail = match route {
                     Route::Proxy(port) => format!(
                         "Traffic reached 127.0.0.1:{port} but not Cloudflare WARP (warp={}).",
+                        if found.warp.is_empty() { "missing" } else { &found.warp }
+                    ),
+                    Route::Url(_) => format!(
+                        "Traffic reached the configured proxy but not Cloudflare WARP (warp={}).",
                         if found.warp.is_empty() { "missing" } else { &found.warp }
                     ),
                     Route::Direct => format!(
@@ -526,7 +578,7 @@ pub(crate) fn verify_route(route: Route, budget: Duration, max_each: Duration) -
 }
 
 fn base_report(cli: Option<&Path>, fallback_port: u16) -> Report {
-    let mut report = Report { port: fallback_port, ..Report::default() };
+    let mut report = Report { backend: "warp".into(), port: fallback_port, ..Report::default() };
     let Some(cli) = cli else { return report };
     report.cli = Some(cli.to_string_lossy().into_owned());
     let (_, version_out) = run(&cli.to_string_lossy(), &["--version"]);
@@ -700,7 +752,7 @@ pub(crate) fn wait_new_address(route: Route, before: &str, budget: Duration) -> 
     let mut last_route;
     let deadline = Instant::now() + budget;
     loop {
-        match probe_route(route, deadline, Duration::from_secs(4)) {
+        match probe_route(route.clone(), deadline, Duration::from_secs(4)) {
             Ok(trace) if trace.is_warp() && trace.ip != before => return Ok(trace),
             Ok(trace) if trace.is_warp() => {
                 last_route = format!("the address stayed {}", trace.ip);
@@ -938,10 +990,19 @@ pub(crate) fn purge_free_identity() -> Result<bool, String> {
     }
 }
 
-fn job_status(step: &dyn Fn(Msg)) -> Outcome {
+fn job_status(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    match prefs.backend {
+        Backend::Warp => warp_status(&prefs, step),
+        Backend::Proxy => proxy_status(&prefs, step),
+        Backend::Tor => tor_status(&prefs, step),
+        Backend::WireGuard => wireguard_status(&prefs, step),
+    }
+}
+
+fn warp_status(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
     step_text(step, "Checking WARP status…");
     let cli = resolve_cli();
-    let report = collect_report(cli.as_deref(), load_prefs().port);
+    let report = collect_report(cli.as_deref(), prefs.port);
     if report.cli.is_none() {
         return Outcome {
             ok: false,
@@ -950,6 +1011,7 @@ fn job_status(step: &dyn Fn(Msg)) -> Outcome {
             restart_engine: false,
             enable_routing: false,
             trusted_changed: 0,
+            wireguard: None,
         };
     }
     Outcome {
@@ -959,11 +1021,27 @@ fn job_status(step: &dyn Fn(Msg)) -> Outcome {
         restart_engine: false,
         enable_routing: false,
         trusted_changed: 0,
+        wireguard: None,
     }
 }
 
-fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
-    let port = load_prefs().port;
+fn job_rotate(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    match prefs.backend {
+        Backend::Warp => warp_rotate(&prefs, step),
+        Backend::Tor => tor_rotate(&prefs, step),
+        Backend::Proxy => fail_outcome(
+            "Rotation is only available for Cloudflare WARP and Tor. Change the Proxy exit, or rotate on your provider's side.",
+            Some(proxy_report(&prefs)),
+        ),
+        Backend::WireGuard => fail_outcome(
+            "Rotation is only available for Cloudflare WARP and Tor. Reconnect your WireGuard tunnel to change its endpoint.",
+            Some(wireguard_report(&prefs)),
+        ),
+    }
+}
+
+fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    let port = prefs.port;
     let Some(cli) = resolve_cli() else {
         return Outcome {
             ok: false,
@@ -972,6 +1050,7 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             restart_engine: false,
             enable_routing: false,
             trusted_changed: 0,
+            wireguard: None,
         };
     };
     if warp_managed(&cli) == Some(true) {
@@ -982,6 +1061,7 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             restart_engine: false,
             enable_routing: false,
             trusted_changed: 0,
+            wireguard: None,
         };
     }
     // WARP's trusted-network switches turn it off on Ethernet/Wi-Fi. Switch them off for the
@@ -989,7 +1069,7 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
     let trusted = unblock_trusted_warp(&cli);
     step_text(step, "Checking the current address…");
     if let Err(err) = ensure_proxy(&cli, port) {
-        let trusted_changed = if load_prefs().enabled {
+        let trusted_changed = if prefs.enabled {
             trusted
         } else {
             restore_trusted_warp(&cli, trusted);
@@ -1002,10 +1082,11 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             restart_engine: false,
             enable_routing: false,
             trusted_changed,
+            wireguard: None,
         };
     }
     let route = Route::Proxy(port);
-    let before = match probe_route(route, Instant::now() + Duration::from_secs(8), Duration::from_secs(3)) {
+    let before = match probe_route(route.clone(), Instant::now() + Duration::from_secs(8), Duration::from_secs(3)) {
         Ok(trace) if trace.is_warp() => trace.ip,
         Ok(_) => String::new(),
         Err(_) => String::new(),
@@ -1041,7 +1122,7 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             continue;
         }
         step_text(step, "Waiting for the new address…");
-        let new_ip = match wait_new_address(route, &before, Duration::from_secs(30)) {
+        let new_ip = match wait_new_address(route.clone(), &before, Duration::from_secs(30)) {
             Ok(trace) => trace.ip,
             Err(last_route) => {
                 same_ip += 1;
@@ -1068,13 +1149,14 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             restart_engine: true,
             enable_routing: false,
             trusted_changed: trusted,
+            wireguard: None,
         };
     }
     // A failed rotation may have left WARP without a registration or disconnected. Restore a
     // working proxy so routing keeps going; the next automatic attempt can rotate again.
     step_text(step, "Rotation failed — restoring the WARP proxy…");
     let _ = ensure_proxy(&cli, port);
-    let trusted_changed = if load_prefs().enabled {
+    let trusted_changed = if prefs.enabled {
         trusted
     } else {
         restore_trusted_warp(&cli, trusted);
@@ -1087,6 +1169,7 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
         restart_engine: false,
         enable_routing: false,
         trusted_changed,
+        wireguard: None,
     }
 }
 
@@ -1108,11 +1191,21 @@ fn enable_failed(cli: &Path, port: u16, reason: &str, verdict: Option<&Verdict>,
         restart_engine: false,
         enable_routing: false,
         trusted_changed: 0,
+        wireguard: None,
     }
 }
 
-fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
-    let port = load_prefs().port;
+fn job_enable(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    match prefs.backend {
+        Backend::Warp => warp_enable(&prefs, step),
+        Backend::Proxy => proxy_enable(&prefs, step),
+        Backend::Tor => tor_enable(&prefs, step),
+        Backend::WireGuard => wireguard_enable(&prefs, step),
+    }
+}
+
+fn warp_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    let port = prefs.port;
     let Some(cli) = resolve_cli() else {
         return Outcome {
             ok: false,
@@ -1121,6 +1214,7 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
             restart_engine: false,
             enable_routing: false,
             trusted_changed: 0,
+            wireguard: None,
         };
     };
     // A home router on Ethernet is often a WARP "trusted network" where WARP switches itself off;
@@ -1132,7 +1226,7 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
     }
     step_text(step, "Checking the route through Cloudflare WARP…");
     let route = Route::Proxy(port);
-    let mut verdict = verify_route(route, Duration::from_secs(22), PROBE_TIMEOUT);
+    let mut verdict = verify_route(route.clone(), Duration::from_secs(22), PROBE_TIMEOUT);
     if !verdict.route_ok() && warp_connected(&cli) {
         // WARP says connected but nothing answers through its local proxy. A fresh WARP session
         // usually brings the tunnel back, so reconnect once before giving up.
@@ -1142,7 +1236,7 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
         match ensure_proxy(&cli, port) {
             Ok(()) => {
                 step_text(step, "Checking the route again after reconnecting…");
-                verdict = verify_route(route, Duration::from_secs(30), PROBE_TIMEOUT);
+                verdict = verify_route(route.clone(), Duration::from_secs(30), PROBE_TIMEOUT);
             }
             Err(err) => return enable_failed(&cli, port, &err, Some(&verdict), trusted),
         }
@@ -1158,6 +1252,7 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
             restart_engine: true,
             enable_routing: true,
             trusted_changed: trusted,
+            wireguard: None,
         };
     }
     restore_trusted_warp(&cli, trusted);
@@ -1186,12 +1281,847 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
         restart_engine: false,
         enable_routing: false,
         trusted_changed: 0,
+        wireguard: None,
     }
 }
 
 #[cfg(windows)]
 fn ps_quote_single(value: &str) -> String {
     value.replace('\'', "''")
+}
+
+/// Runs `exe` elevated with `arg_line` through PowerShell, returning its exit error text.
+#[cfg(windows)]
+fn run_elevated(exe: &Path, arg_line: &str) -> Result<(), String> {
+    let script = format!(
+        "$ErrorActionPreference='Stop'; try {{ $p=Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ Write-Output $_.Exception.Message; exit 1 }}",
+        ps_quote_single(&exe.to_string_lossy()),
+        ps_quote_single(arg_line)
+    );
+    let (code, stdout, stderr) = run_full("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]);
+    if code == Some(0) {
+        return Ok(());
+    }
+    let detail = format!("{}{}", stdout.trim(), stderr.trim());
+    if detail.is_empty() {
+        Err("the elevation prompt was cancelled or the command failed".into())
+    } else {
+        Err(brief(&detail))
+    }
+}
+
+pub(crate) fn wait_new_address_any(route: Route, before: &str, budget: Duration) -> Result<Trace, String> {
+    let mut last_route;
+    let deadline = Instant::now() + budget;
+    loop {
+        match probe_route(route.clone(), deadline, Duration::from_secs(4)) {
+            Ok(trace) if trace.is_complete() && (before.is_empty() || trace.ip != before) => return Ok(trace),
+            Ok(trace) if trace.is_complete() => last_route = format!("the address stayed {}", trace.ip),
+            Ok(_) => last_route = "the reply was incomplete".to_owned(),
+            Err(err) => last_route = err,
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        sleep_ms((deadline - now).min(Duration::from_millis(800)).as_millis() as u64);
+    }
+    Err(last_route)
+}
+
+fn verify_complete_changed(route: Route, before: &str, budget: Duration, max_each: Duration) -> Verdict {
+    let deadline = Instant::now() + budget;
+    let mut trace = Trace::default();
+    let mut detail = String::new();
+    loop {
+        match probe_route(route.clone(), deadline, max_each) {
+            Ok(found) => {
+                if found.is_complete() && (before.is_empty() || found.ip != before) {
+                    return Verdict { trace: found, detail: String::new() };
+                }
+                if found.is_complete() {
+                    detail = format!(
+                        "Traffic still leaves from the previous address ({}), so the new route is not carrying it.",
+                        found.ip
+                    );
+                } else {
+                    detail = "The route probe reply was incomplete.".into();
+                }
+                trace = found;
+            }
+            Err(err) => detail = sentence(&err),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        sleep_ms((deadline - now).min(Duration::from_millis(900)).as_millis() as u64);
+    }
+    Verdict { trace, detail }
+}
+
+#[cfg(windows)]
+fn wireguard_tool(name: &str) -> Option<PathBuf> {
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = std::env::var_os(var) {
+            let path = PathBuf::from(pf).join("WireGuard").join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let (ok, out) = run("where", &[name]);
+    if ok
+        && let Some(line) = out.lines().map(str::trim).find(|l| !l.is_empty())
+    {
+        let path = PathBuf::from(line);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn wireguard_exe() -> Option<PathBuf> {
+    wireguard_tool("wireguard.exe")
+}
+
+#[cfg(windows)]
+fn wg_exe() -> Option<PathBuf> {
+    wireguard_tool("wg.exe")
+}
+
+#[cfg(not(windows))]
+fn wireguard_exe() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+fn wg_exe() -> Option<PathBuf> {
+    None
+}
+
+fn wg_tunnel_active(tunnel: &str) -> bool {
+    let Some(wg) = wg_exe() else { return false };
+    run(&wg.to_string_lossy(), &["show", tunnel, "latest-handshakes"]).0
+}
+
+fn wg_handshake_recent(tunnel: &str) -> bool {
+    let Some(wg) = wg_exe() else { return false };
+    let (ok, out) = run(&wg.to_string_lossy(), &["show", tunnel, "latest-handshakes"]);
+    if !ok {
+        return false;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for line in out.lines() {
+        if let Some(stamp) = line.split_whitespace().last().and_then(|s| s.parse::<u64>().ok())
+            && stamp > 0
+            && now.saturating_sub(stamp) <= 180
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn wg_config_summary(prefs: &Prefs) -> Result<wazi_egress::wireguard::ConfigSummary, String> {
+    let path_text = prefs.wg_config.trim();
+    if path_text.is_empty() {
+        return Err("Enter the path to a full-tunnel WireGuard .conf file first.".into());
+    }
+    let path = Path::new(path_text);
+    if !path.is_file() {
+        return Err(format!("WireGuard config file not found at {path_text}."));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("Could not read the WireGuard config: {err}"))?;
+    wazi_egress::wireguard::validate_config(path, &text)
+}
+
+#[cfg(windows)]
+fn wireguard_activate(conf: &Path, tunnel: &str) -> Result<(), String> {
+    let exe = wireguard_exe()
+        .ok_or_else(|| "WireGuard for Windows is not installed (wireguard.exe was not found).".to_owned())?;
+    let conf_text = conf.to_string_lossy().replace('"', "");
+    let arg_line = format!("/installtunnelservice \"{conf_text}\"");
+    let _ = tunnel;
+    run_elevated(&exe, &arg_line).map_err(|err| format!("WireGuard tunnel could not be installed: {err}"))
+}
+
+#[cfg(windows)]
+fn wireguard_deactivate(tunnel: &str) -> Result<(), String> {
+    let exe = wireguard_exe()
+        .ok_or_else(|| "WireGuard for Windows is not installed (wireguard.exe was not found).".to_owned())?;
+    run_elevated(&exe, &format!("/uninstalltunnelservice \"{tunnel}\""))
+        .map_err(|err| format!("WireGuard tunnel could not be removed: {err}"))
+}
+
+#[cfg(not(windows))]
+fn wireguard_activate(_conf: &Path, _tunnel: &str) -> Result<(), String> {
+    Err("WireGuard routing is Windows-only in this build.".into())
+}
+
+#[cfg(not(windows))]
+fn wireguard_deactivate(_tunnel: &str) -> Result<(), String> {
+    Err("WireGuard routing is Windows-only in this build.".into())
+}
+
+#[cfg(windows)]
+fn wait_wg_ready(tunnel: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if wg_tunnel_active(tunnel) && wg_handshake_recent(tunnel) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep_ms(600);
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_wg_ready(_tunnel: &str, _timeout: Duration) -> bool {
+    false
+}
+
+fn proxy_report(prefs: &Prefs) -> Report {
+    let mut report = Report { backend: "proxy".into(), mode: "Proxy".into(), ..Report::default() };
+    match ProxySpec::parse(&prefs.proxy) {
+        Err(err) => {
+            report.detail = sentence(&err);
+        }
+        Ok(spec) => {
+            report.mode = format!("Proxy · {}", spec.redacted());
+            let route = if spec.is_socks() {
+                match super::ensure_socks_proxy_bridge(&spec) {
+                    Ok(port) => Route::Proxy(port),
+                    Err(err) => {
+                        report.detail = sentence(&err);
+                        return report;
+                    }
+                }
+            } else {
+                Route::Url(spec.url())
+            };
+            match probe_route(route, Instant::now() + Duration::from_secs(6), Duration::from_secs(3)) {
+                Ok(trace) => {
+                    report.connected = trace.is_complete();
+                    report.ip = trace.ip;
+                    report.warp = trace.warp;
+                    if !report.connected {
+                        report.detail = "The proxy replied without a complete Cloudflare trace.".into();
+                    }
+                }
+                Err(err) => report.detail = sentence(&err),
+            }
+        }
+    }
+    report
+}
+
+fn tor_report_light(prefs: &Prefs) -> Report {
+    Report {
+        backend: "tor".into(),
+        mode: format!("Tor · 127.0.0.1:{}", prefs.tor_port),
+        port: prefs.tor_port,
+        ..Report::default()
+    }
+}
+
+fn tor_report(prefs: &Prefs) -> Report {
+    let mut report = tor_report_light(prefs);
+    if !super::address_listening("127.0.0.1", prefs.tor_port) {
+        report.detail = format!(
+            "Tor is not listening on 127.0.0.1:{}. Start Tor (or Tor Browser) and set the Tor SOCKS port.",
+            prefs.tor_port
+        );
+        return report;
+    }
+    let bridge_port = match super::ensure_tor_bridge(prefs.tor_port) {
+        Ok(port) => port,
+        Err(err) => {
+            report.detail = sentence(&err);
+            return report;
+        }
+    };
+    match probe_route(Route::Proxy(bridge_port), Instant::now() + Duration::from_secs(10), Duration::from_secs(4)) {
+        Ok(trace) => {
+            report.connected = trace.is_complete();
+            report.ip = trace.ip;
+            report.warp = trace.warp;
+            if !report.connected {
+                report.detail = "Tor replied without a complete Cloudflare trace.".into();
+            }
+        }
+        Err(err) => report.detail = sentence(&err),
+    }
+    report
+}
+
+fn wireguard_report(prefs: &Prefs) -> Report {
+    let mut report = Report { backend: "wireguard".into(), mode: "WireGuard".into(), ..Report::default() };
+    let tunnel = if prefs.wg_tunnel.trim().is_empty() {
+        match wg_config_summary(prefs) {
+            Ok(summary) => summary.tunnel,
+            Err(err) => {
+                report.detail = sentence(&err);
+                return report;
+            }
+        }
+    } else {
+        prefs.wg_tunnel.trim().to_owned()
+    };
+    report.mode = format!("WireGuard · {tunnel}");
+    if wireguard_exe().is_none() || wg_exe().is_none() {
+        report.detail = "WireGuard for Windows is not installed. Install it from wireguard.com first.".into();
+        return report;
+    }
+    if !wg_tunnel_active(&tunnel) {
+        report.detail = format!("WireGuard tunnel '{tunnel}' is not running. Turn Routing on to start it.");
+        return report;
+    }
+    if !wg_handshake_recent(&tunnel) {
+        report.detail = format!("WireGuard tunnel '{tunnel}' has no recent handshake.");
+        return report;
+    }
+    report.connected = true;
+    match probe_route(Route::Direct, Instant::now() + Duration::from_secs(6), Duration::from_secs(3)) {
+        Ok(trace) => {
+            report.connected = trace.is_complete();
+            report.ip = trace.ip;
+            report.warp = trace.warp;
+            if !report.connected {
+                report.detail = "The route probe reply was incomplete.".into();
+            }
+        }
+        Err(err) => {
+            report.connected = false;
+            report.detail = sentence(&err);
+        }
+    }
+    report
+}
+
+fn proxy_status(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    step_text(step, "Checking the proxy status…");
+    let report = proxy_report(prefs);
+    let ok = report.detail.is_empty() || report.connected;
+    Outcome {
+        ok,
+        summary: if ok { "Proxy status refreshed.".into() } else { format!("Proxy check: {}", report.detail) },
+        report: Some(report),
+        restart_engine: false,
+        enable_routing: false,
+        trusted_changed: 0,
+        wireguard: None,
+    }
+}
+
+fn tor_status(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    step_text(step, "Checking the Tor status…");
+    let report = tor_report(prefs);
+    let ok = report.detail.is_empty() || report.connected;
+    Outcome {
+        ok,
+        summary: if ok { "Tor status refreshed.".into() } else { format!("Tor check: {}", report.detail) },
+        report: Some(report),
+        restart_engine: false,
+        enable_routing: false,
+        trusted_changed: 0,
+        wireguard: None,
+    }
+}
+
+fn wireguard_status(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    step_text(step, "Checking the WireGuard status…");
+    let report = wireguard_report(prefs);
+    let ok = report.detail.is_empty() || report.connected;
+    Outcome {
+        ok,
+        summary: if ok { "WireGuard status refreshed.".into() } else { format!("WireGuard check: {}", report.detail) },
+        report: Some(report),
+        restart_engine: false,
+        enable_routing: false,
+        trusted_changed: 0,
+        wireguard: None,
+    }
+}
+
+fn proxy_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    let spec = match ProxySpec::parse(&prefs.proxy) {
+        Ok(spec) => spec,
+        Err(err) => {
+            return fail_outcome(
+                format!("Routing was not turned on. {}", sentence(&err)),
+                Some(proxy_report(prefs)),
+            );
+        }
+    };
+    let route = if spec.is_socks() {
+        step_text(step, format!("Starting the local bridge to {}…", spec.redacted()));
+        match super::ensure_socks_proxy_bridge(&spec) {
+            Ok(port) => Route::Proxy(port),
+            Err(err) => {
+                return fail_outcome(
+                    format!("Routing was not turned on. {}", sentence(&err)),
+                    Some(proxy_report(prefs)),
+                );
+            }
+        }
+    } else {
+        Route::Url(spec.url())
+    };
+    step_text(step, format!("Checking the route through {}…", spec.redacted()));
+    let verdict = verify_route_any(route, Duration::from_secs(22), PROBE_TIMEOUT);
+    let mut report = Report {
+        backend: "proxy".into(),
+        mode: format!("Proxy · {}", spec.redacted()),
+        ..Report::default()
+    };
+    report.ip = verdict.trace.ip.clone();
+    report.warp = verdict.trace.warp.clone();
+    if verdict.complete_ok() {
+        report.connected = true;
+        return Outcome {
+            ok: true,
+            summary: format!("Routing on. Traffic is going through {} ({}).", spec.redacted(), verdict.trace.ip),
+            report: Some(report),
+            restart_engine: true,
+            enable_routing: true,
+            trusted_changed: 0,
+            wireguard: None,
+        };
+    }
+    report.detail = if verdict.detail.is_empty() {
+        "The proxy did not return a complete Cloudflare trace.".into()
+    } else {
+        verdict.detail.clone()
+    };
+    fail_outcome(
+        format!("Routing was not turned on. Traffic did not pass through the proxy. {}", sentence(&report.detail)),
+        Some(report),
+    )
+}
+
+fn tor_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    let port = prefs.tor_port;
+    if !super::address_listening("127.0.0.1", port) {
+        return fail_outcome(
+            format!(
+                "Routing was not turned on. Tor is not listening on 127.0.0.1:{port}. Start Tor (or Tor Browser) and make sure its SOCKS port is {port}."
+            ),
+            Some(tor_report_light(prefs)),
+        );
+    }
+    step_text(step, format!("Starting the local bridge to Tor on 127.0.0.1:{port}…"));
+    let bridge_port = match super::ensure_tor_bridge(port) {
+        Ok(port) => port,
+        Err(err) => {
+            return fail_outcome(
+                format!("Routing was not turned on. {}", sentence(&err)),
+                Some(tor_report_light(prefs)),
+            );
+        }
+    };
+    step_text(step, "Checking the route through Tor…");
+    let verdict = verify_route_any(Route::Proxy(bridge_port), Duration::from_secs(24), PROBE_TIMEOUT);
+    let mut report = tor_report_light(prefs);
+    report.ip = verdict.trace.ip.clone();
+    report.warp = verdict.trace.warp.clone();
+    if verdict.complete_ok() {
+        report.connected = true;
+        return Outcome {
+            ok: true,
+            summary: format!("Routing on. Traffic is going through Tor ({}).", verdict.trace.ip),
+            report: Some(report),
+            restart_engine: true,
+            enable_routing: true,
+            trusted_changed: 0,
+            wireguard: None,
+        };
+    }
+    report.detail = if verdict.detail.is_empty() {
+        "Tor did not return a complete Cloudflare trace.".into()
+    } else {
+        verdict.detail.clone()
+    };
+    fail_outcome(
+        format!("Routing was not turned on. Traffic did not pass through Tor. {}", sentence(&report.detail)),
+        Some(report),
+    )
+}
+
+fn tor_control_port(socks_port: u16) -> u16 {
+    match socks_port {
+        9050 => 9051,
+        9150 => 9151,
+        other => other.saturating_add(1),
+    }
+}
+
+fn tor_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    if !super::address_listening("127.0.0.1", prefs.tor_port) {
+        return fail_outcome(
+            format!("Tor is not listening on 127.0.0.1:{}. Start Tor first.", prefs.tor_port),
+            Some(tor_report_light(prefs)),
+        );
+    }
+    let bridge_port = match super::ensure_tor_bridge(prefs.tor_port) {
+        Ok(port) => port,
+        Err(err) => return fail_outcome(err, Some(tor_report_light(prefs))),
+    };
+    let control_port = tor_control_port(prefs.tor_port);
+    if !super::address_listening("127.0.0.1", control_port) {
+        return fail_outcome(
+            format!(
+                "Tor's control port 127.0.0.1:{control_port} is not open, so the exit address cannot be rotated. Enable ControlPort {control_port} in torrc (with cookie authentication or a control password in egress.json) and try again."
+            ),
+            Some(tor_report_light(prefs)),
+        );
+    }
+    let route = Route::Proxy(bridge_port);
+    step_text(step, "Checking the current Tor exit address…");
+    let before = match probe_route(route.clone(), Instant::now() + Duration::from_secs(10), Duration::from_secs(4)) {
+        Ok(trace) if trace.is_complete() => trace.ip,
+        _ => String::new(),
+    };
+    let mut same = 0u32;
+    let mut failure = "Tor did not switch to a new exit address.".to_owned();
+    for attempt in 1..=3u32 {
+        if attempt > 1 {
+            sleep_ms(2_000);
+        }
+        step_text(step, format!("Requesting a new Tor circuit (attempt {attempt} of 3)…"));
+        if let Err(err) = wazi_egress::tor::newnym(control_port, &prefs.tor_password) {
+            failure = format!("Tor did not accept the circuit reset: {err}");
+            step_text(step, "Tor's control port did not accept the circuit reset.");
+            break;
+        }
+        sleep_ms(1_500);
+        step_text(step, "Waiting for a new exit address…");
+        match wait_new_address_any(route.clone(), &before, Duration::from_secs(24)) {
+            Ok(trace) => {
+                match purge_free_identity() {
+                    Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
+                    Ok(false) => step_text(step, "No saved free sign-in found to clear."),
+                    Err(err) => step_text(
+                        step,
+                        format!("Note: could not clear the saved free sign-in ({err}). Rotation still applied."),
+                    ),
+                }
+                let mut report = tor_report_light(prefs);
+                report.connected = true;
+                report.ip = trace.ip.clone();
+                report.warp = trace.warp.clone();
+                let was = if before.is_empty() { "unknown".to_owned() } else { before.clone() };
+                return Outcome {
+                    ok: true,
+                    summary: format!("New Tor exit address {} (was {was}).", trace.ip),
+                    report: Some(report),
+                    restart_engine: true,
+                    enable_routing: false,
+                    trusted_changed: 0,
+                    wireguard: None,
+                };
+            }
+            Err(reason) => {
+                same += 1;
+                failure = format!("Tor rotated, but a new address could not be confirmed: {reason}.");
+                step_text(step, "The exit address did not change.");
+                if same >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    let mut report = tor_report_light(prefs);
+    report.ip = before;
+    report.detail = failure.clone();
+    Outcome {
+        ok: false,
+        summary: failure,
+        report: Some(report),
+        restart_engine: false,
+        enable_routing: false,
+        trusted_changed: 0,
+        wireguard: None,
+    }
+}
+
+fn wireguard_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    let mut report = Report { backend: "wireguard".into(), mode: "WireGuard".into(), ..Report::default() };
+    let config = match wg_config_summary(prefs) {
+        Ok(config) => config,
+        Err(err) => {
+            report.detail = sentence(&err);
+            return fail_outcome(format!("Routing was not turned on. {}", sentence(&err)), Some(report));
+        }
+    };
+    let tunnel = if prefs.wg_tunnel.trim().is_empty() {
+        config.tunnel.clone()
+    } else {
+        prefs.wg_tunnel.trim().to_owned()
+    };
+    if let Err(err) = wazi_egress::wireguard::validate_tunnel_name(&tunnel) {
+        report.detail = sentence(&err);
+        return fail_outcome(format!("Routing was not turned on. {}", sentence(&err)), Some(report));
+    }
+    report.mode = format!("WireGuard · {tunnel}");
+    if wireguard_exe().is_none() || wg_exe().is_none() {
+        report.detail = "WireGuard for Windows is not installed. Install it from wireguard.com first.".into();
+        return fail_outcome(format!("Routing was not turned on. {}", report.detail), Some(report));
+    }
+    let preexisting = wg_tunnel_active(&tunnel);
+    let baseline = if preexisting {
+        String::new()
+    } else {
+        step_text(step, "Recording the current address before starting the tunnel…");
+        match probe_route(Route::Direct, Instant::now() + Duration::from_secs(6), Duration::from_secs(3)) {
+            Ok(trace) if trace.is_complete() => trace.ip,
+            _ => String::new(),
+        }
+    };
+    let mut started = preexisting;
+    if !preexisting {
+        step_text(step, format!("Starting WireGuard tunnel '{tunnel}' — approve the Windows prompt…"));
+        let conf = PathBuf::from(prefs.wg_config.trim());
+        if let Err(err) = wireguard_activate(&conf, &tunnel) {
+            report.detail = sentence(&err);
+            return Outcome {
+                ok: false,
+                summary: format!("Routing was not turned on. {}", sentence(&err)),
+                report: Some(report),
+                restart_engine: false,
+                enable_routing: false,
+                trusted_changed: 0,
+                wireguard: Some((tunnel, false)),
+            };
+        }
+        started = true;
+        step_text(step, "Waiting for the WireGuard handshake…");
+        if !wait_wg_ready(&tunnel, Duration::from_secs(15)) {
+            step_text(step, "No handshake arrived — removing the tunnel again…");
+            let _ = wireguard_deactivate(&tunnel);
+            report.detail = "WireGuard was installed but did not complete a handshake within 15 seconds.".into();
+            return Outcome {
+                ok: false,
+                summary: "Routing was not turned on. WireGuard did not complete a handshake within 15 seconds, so the tunnel was removed again.".into(),
+                report: Some(report),
+                restart_engine: false,
+                enable_routing: false,
+                trusted_changed: 0,
+                wireguard: Some((tunnel, false)),
+            };
+        }
+    } else {
+        step_text(step, format!("WireGuard tunnel '{tunnel}' is already running — checking its handshake…"));
+        if !wg_handshake_recent(&tunnel) {
+            report.detail = format!("WireGuard tunnel '{tunnel}' has no recent handshake.");
+            return Outcome {
+                ok: false,
+                summary: format!("Routing was not turned on. WireGuard tunnel '{tunnel}' is running but has no recent handshake."),
+                report: Some(report),
+                restart_engine: false,
+                enable_routing: false,
+                trusted_changed: 0,
+                wireguard: Some((tunnel, false)),
+            };
+        }
+    }
+    step_text(step, "Checking traffic through the WireGuard tunnel…");
+    let verdict = if preexisting {
+        verify_route_any(Route::Direct, Duration::from_secs(18), PROBE_TIMEOUT)
+    } else {
+        verify_complete_changed(Route::Direct, &baseline, Duration::from_secs(18), PROBE_TIMEOUT)
+    };
+    if verdict.complete_ok() {
+        report.connected = true;
+        report.ip = verdict.trace.ip.clone();
+        report.warp = verdict.trace.warp.clone();
+        let summary = if preexisting {
+            format!("Routing on. WireGuard tunnel '{tunnel}' was already running and is carrying traffic ({}).", verdict.trace.ip)
+        } else {
+            format!("Routing on. WireGuard tunnel '{tunnel}' started and is carrying traffic ({}).", verdict.trace.ip)
+        };
+        return Outcome {
+            ok: true,
+            summary,
+            report: Some(report),
+            restart_engine: true,
+            enable_routing: true,
+            trusted_changed: 0,
+            wireguard: Some((tunnel, started)),
+        };
+    }
+    report.ip = verdict.trace.ip.clone();
+    report.warp = verdict.trace.warp.clone();
+    report.detail = if verdict.detail.is_empty() {
+        "Traffic did not pass through the WireGuard tunnel.".into()
+    } else {
+        verdict.detail.clone()
+    };
+    if started && !preexisting {
+        step_text(step, "Removing the WireGuard tunnel because the route check failed…");
+        let _ = wireguard_deactivate(&tunnel);
+        started = false;
+    }
+    let summary = if preexisting {
+        format!("Routing was not turned on. WireGuard tunnel '{tunnel}' is running but traffic did not pass through it. {}", sentence(&report.detail))
+    } else {
+        format!("Routing was not turned on. {}", sentence(&report.detail))
+    };
+    Outcome {
+        ok: false,
+        summary,
+        report: Some(report),
+        restart_engine: false,
+        enable_routing: false,
+        trusted_changed: 0,
+        wireguard: Some((tunnel, started)),
+    }
+}
+
+/// Verifies the active WireGuard tunnel is running with a recent handshake; returns its name.
+pub(crate) fn wireguard_ready(prefs: &Prefs) -> Result<String, String> {
+    let tunnel = if prefs.wg_tunnel.trim().is_empty() {
+        wg_config_summary(prefs)?.tunnel
+    } else {
+        prefs.wg_tunnel.trim().to_owned()
+    };
+    if wireguard_exe().is_none() || wg_exe().is_none() {
+        return Err("WireGuard for Windows is not installed.".into());
+    }
+    if !wg_tunnel_active(&tunnel) {
+        return Err(format!("WireGuard tunnel '{tunnel}' is not running."));
+    }
+    if !wg_handshake_recent(&tunnel) {
+        return Err(format!("WireGuard tunnel '{tunnel}' has no recent handshake."));
+    }
+    Ok(tunnel)
+}
+
+fn light_report(prefs: &Prefs, tunnel_hint: Option<&str>) -> Report {
+    match prefs.backend {
+        Backend::Warp => {
+            let cli = resolve_cli();
+            base_report(cli.as_deref(), prefs.port)
+        }
+        Backend::Proxy => Report {
+            backend: "proxy".into(),
+            mode: match ProxySpec::parse(&prefs.proxy) {
+                Ok(spec) => format!("Proxy · {}", spec.redacted()),
+                Err(_) => "Proxy".into(),
+            },
+            ..Report::default()
+        },
+        Backend::Tor => tor_report_light(prefs),
+        Backend::WireGuard => {
+            let tunnel = tunnel_hint.unwrap_or_else(|| {
+                if prefs.wg_tunnel.trim().is_empty() {
+                    ""
+                } else {
+                    prefs.wg_tunnel.trim()
+                }
+            });
+            Report {
+                backend: "wireguard".into(),
+                mode: if tunnel.is_empty() {
+                    "WireGuard".into()
+                } else {
+                    format!("WireGuard · {tunnel}")
+                },
+                ..Report::default()
+            }
+        }
+    }
+}
+
+fn job_deactivate(
+    prefs: &Prefs,
+    step: &dyn Fn(Msg),
+    restore_trusted: u8,
+    wireguard: Option<String>,
+) -> Outcome {
+    let mut notes: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    if restore_trusted != 0 {
+        step_text(step, "Restoring Cloudflare WARP trusted-network settings…");
+        match resolve_cli() {
+            Some(cli) => {
+                restore_trusted_warp(&cli, restore_trusted);
+                notes.push("WARP trusted-network auto-off restored.".to_owned());
+            }
+            None => notes.push("WARP trusted-network settings could not be restored because warp-cli.exe was not found.".to_owned()),
+        }
+    }
+    let removed_tunnel = wireguard.filter(|tunnel| !tunnel.trim().is_empty());
+    if let Some(tunnel) = removed_tunnel.as_deref() {
+        step_text(step, format!("Removing WireGuard tunnel '{tunnel}' — approve the Windows prompt…"));
+        match wireguard_deactivate(tunnel) {
+            Ok(()) => notes.push(format!("WireGuard tunnel '{tunnel}' removed.")),
+            Err(err) => failures.push(err),
+        }
+    }
+    super::stop_bridges();
+    let report = light_report(prefs, removed_tunnel.as_deref());
+    let mut summary = "Routing off.".to_owned();
+    if failures.is_empty() {
+        for note in &notes {
+            summary.push(' ');
+            summary.push_str(note);
+        }
+    } else {
+        summary.push(' ');
+        summary.push_str(&failures.join(" "));
+    }
+    Outcome {
+        ok: failures.is_empty(),
+        summary,
+        report: Some(report),
+        restart_engine: true,
+        enable_routing: false,
+        trusted_changed: 0,
+        wireguard: None,
+    }
+}
+
+/// Live check used by the UI's background watchdog: is the enabled backend still reachable?
+pub(crate) fn egress_alive(prefs: &Prefs) -> bool {
+    if !prefs.enabled {
+        return false;
+    }
+    match prefs.backend {
+        Backend::Warp => super::proxy_listening(prefs.port),
+        Backend::Proxy => match ProxySpec::parse(&prefs.proxy) {
+            Ok(spec) if spec.is_http() => super::address_listening(&spec.host, spec.port),
+            Ok(spec) if spec.is_socks() => super::ensure_socks_proxy_bridge(&spec)
+                .map(|port| super::proxy_listening(port) && super::address_listening(&spec.host, spec.port))
+                .unwrap_or(false),
+            _ => false,
+        },
+        Backend::Tor => {
+            super::address_listening("127.0.0.1", prefs.tor_port)
+                && super::ensure_tor_bridge(prefs.tor_port)
+                    .map(super::proxy_listening)
+                    .unwrap_or(false)
+        }
+        Backend::WireGuard => {
+            let tunnel = if prefs.wg_tunnel.trim().is_empty() {
+                match wg_config_summary(prefs) {
+                    Ok(summary) => summary.tunnel,
+                    Err(_) => return false,
+                }
+            } else {
+                prefs.wg_tunnel.trim().to_owned()
+            };
+            wg_tunnel_active(&tunnel) && wg_handshake_recent(&tunnel)
+        }
+    }
 }
 
 /// Downloads Cloudflare's official WARP installer, verifies Cloudflare's Authenticode signature,
@@ -1244,8 +2174,19 @@ pub(crate) fn install_warp(step: &mut dyn FnMut(&str)) -> Result<PathBuf, String
 }
 
 #[cfg(windows)]
-fn job_install(step: &dyn Fn(Msg)) -> Outcome {
-    let port = load_prefs().port;
+fn job_install(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    if prefs.backend != Backend::Warp {
+        return fail_outcome(
+            "Install is only for Cloudflare WARP. WireGuard, proxies and Tor are installed by their own apps.",
+            Some(match prefs.backend {
+                Backend::Proxy => proxy_report(&prefs),
+                Backend::Tor => tor_report(&prefs),
+                Backend::WireGuard => wireguard_report(&prefs),
+                Backend::Warp => Report::default(),
+            }),
+        );
+    }
+    let port = prefs.port;
     if let Some(cli) = resolve_cli() {
         // Already present: just configure it.
         step_text(step, "WARP is already installed — configuring proxy mode…");
@@ -1258,6 +2199,7 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
                 restart_engine: true,
                 enable_routing: false,
                 trusted_changed: trusted,
+                wireguard: None,
             },
             Err(err) => {
                 restore_trusted_warp(&cli, trusted);
@@ -1268,6 +2210,7 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
                     restart_engine: false,
                     enable_routing: false,
                     trusted_changed: 0,
+                    wireguard: None,
                 }
             }
         };
@@ -1283,6 +2226,7 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
                 restart_engine: false,
                 enable_routing: false,
                 trusted_changed: 0,
+                wireguard: None,
             };
         }
     };
@@ -1296,6 +2240,7 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
             restart_engine: true,
             enable_routing: false,
             trusted_changed: trusted,
+            wireguard: None,
         },
         Err(err) => {
             restore_trusted_warp(&cli, trusted);
@@ -1306,21 +2251,23 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
                 restart_engine: false,
                 enable_routing: false,
                 trusted_changed: 0,
+                wireguard: None,
             }
         }
     }
 }
 
 #[cfg(not(windows))]
-fn job_install(_step: &dyn Fn(Msg)) -> Outcome {
+fn job_install(prefs: Prefs, _step: &dyn Fn(Msg)) -> Outcome {
     Outcome {
         ok: false,
         summary: "One-click WARP install is Windows-only. Install Cloudflare WARP manually, then use Refresh."
             .into(),
-        report: Some(collect_report(resolve_cli().as_deref(), load_prefs().port)),
+        report: Some(collect_report(resolve_cli().as_deref(), prefs.port)),
         restart_engine: false,
         enable_routing: false,
         trusted_changed: 0,
+        wireguard: None,
     }
 }
 

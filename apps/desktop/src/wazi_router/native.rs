@@ -7,15 +7,15 @@ use opencode_ui::{
     palette::{Pal, kit},
     widgets::{self, DialogKind, Fit},
 };
-use rune::{El, Key, Tx, row, spacer, text};
-use rune_kit::ButtonVariant;
+use rune::{El, Key, TextEdit, Tx, row, spacer, text};
+use rune_kit::{ButtonVariant, TextInput};
 
-use super::{Job, Msg, Prefs, Report, load_prefs, proxy_listening, save_prefs, worker::run_job};
+use super::{Backend, Job, Msg, Prefs, Report, load_prefs, save_prefs, worker::run_job};
 use crate::{App, pickers::PickerHost as _};
 
 const ID: &str = "dialog.wazi.egress";
 const TITLE: rune::TextStyle = rune::TextStyle::new(20.0, 560.0).lh(28.0).tracking(-0.4);
-/// How often the Egress watchdog checks that the local WARP proxy is still accepting connections.
+/// How often the Egress watchdog checks that the enabled route is still reachable.
 const WATCH_MS: i64 = 8_000;
 /// First wait between automatic rotation attempts after a failure; doubles up to the cap so a
 /// Cloudflare registration rate-limit is not hammered while the free-tier limit stays active.
@@ -29,7 +29,7 @@ const AUTO_STABLE_MS: i64 = 180_000;
 
 enum Phase {
     Idle,
-    Busy { rx: Receiver<Msg>, clears_limit: bool },
+    Busy { rx: Receiver<Msg>, clears_limit: bool, deactivate: bool },
 }
 
 impl Default for Phase {
@@ -57,11 +57,16 @@ struct RouterState {
     /// Consecutive misfires (failed rotations and limit hits that returned right after a
     /// successful rotation), for the automatic retry backoff.
     auto_failures: u32,
-    /// Whether the local WARP proxy port accepted a connection on the last watchdog check.
+    /// Whether the enabled route was reachable on the last watchdog check.
     /// `None` when routing is off or nothing has been checked yet.
     proxy_alive: Option<bool>,
-    /// When the local proxy watchdog last checked the port.
+    /// When the route watchdog last started a check.
     last_watch_ms: i64,
+    /// A background liveness check in flight.
+    watch_rx: Option<Receiver<bool>>,
+    proxy_edit: TextEdit,
+    tor_port_edit: TextEdit,
+    wg_edit: TextEdit,
 }
 
 fn auto_retry_ms(failures: u32) -> i64 {
@@ -143,7 +148,7 @@ pub fn button(s: &App, p: &Pal) -> El {
     } else if checking {
         "Egress router · Check".to_owned()
     } else if state.prefs.enabled {
-        "Egress router · On".to_owned()
+        format!("Egress router · On ({})", state.prefs.backend.label())
     } else {
         "Egress router · Off".to_owned()
     };
@@ -225,6 +230,8 @@ fn spawn_job(s: &mut App, job: Job) -> bool {
         return false;
     }
     let clears_limit = matches!(job, Job::Rotate { .. });
+    let deactivate = matches!(job, Job::Deactivate { .. });
+    let prefs = s.kernel.slots.get(&STATE).prefs.clone();
     let (tx, rx) = mpsc::channel::<Msg>();
     let waker = (*s.waker).clone();
     let spawn = std::thread::Builder::new().name("wazi-egress".into()).spawn(move || {
@@ -236,7 +243,7 @@ fn spawn_job(s: &mut App, job: Job) -> bool {
                 w();
             }
         };
-        let outcome = run_job(job, &step);
+        let outcome = run_job(job, prefs, &step);
         step(Msg::Done(Box::new(outcome)));
     });
     match spawn {
@@ -244,7 +251,8 @@ fn spawn_job(s: &mut App, job: Job) -> bool {
             let at = now_ms(s);
             let hold = crate::free_limit::hold_reset(s);
             let state = s.kernel.slots.get_mut(&STATE);
-            state.phase = Phase::Busy { rx, clears_limit };
+            state.phase = Phase::Busy { rx, clears_limit, deactivate };
+            state.watch_rx = None;
             state.lines.clear();
             if clears_limit {
                 state.last_auto_ms = at;
@@ -276,10 +284,13 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
         let prefs = load_prefs();
         let now = now_ms(s);
         let state = s.kernel.slots.get_mut(&STATE);
+        state.proxy_edit = TextEdit::new(prefs.proxy.as_str());
+        state.tor_port_edit = TextEdit::new(&prefs.tor_port.to_string());
+        state.wg_edit = TextEdit::new(prefs.wg_config.as_str());
         state.prefs = prefs;
         state.loaded = true;
-        state.last_watch_ms = now;
-        state.proxy_alive = prefs.enabled.then(|| proxy_listening(prefs.port));
+        state.last_watch_ms = now - WATCH_MS;
+        state.proxy_alive = None;
         changed = true;
     }
     loop {
@@ -297,10 +308,14 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Ok(Msg::Done(outcome)) => {
-                let (clears_limit, save) = {
+                let (clears_limit, deactivate, save) = {
                     let state = s.kernel.slots.get_mut(&STATE);
-                    let was_rotate = matches!(state.phase, Phase::Busy { clears_limit: true, .. });
+                    let (was_rotate, clears_limit, deactivate) = match state.phase {
+                        Phase::Busy { clears_limit, deactivate, .. } => (clears_limit, clears_limit, deactivate),
+                        Phase::Idle => (false, false, false),
+                    };
                     state.phase = Phase::Idle;
+                    state.watch_rx = None;
                     if outcome.ok && outcome.enable_routing {
                         state.prefs.enabled = true;
                     }
@@ -309,15 +324,22 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     if outcome.trusted_changed != 0 {
                         state.prefs.trusted_restore |= outcome.trusted_changed;
                     }
-                    let save = (outcome.ok && outcome.enable_routing) || outcome.trusted_changed != 0;
-                    // Refresh tool health on every finished job; enabling routing already
-                    // verified the local WARP proxy is listening.
+                    if let Some((tunnel, started)) = &outcome.wireguard {
+                        state.prefs.wg_tunnel = tunnel.clone();
+                        state.prefs.wg_started = *started;
+                    }
+                    let save = (outcome.ok && outcome.enable_routing)
+                        || outcome.trusted_changed != 0
+                        || outcome.wireguard.is_some()
+                        || (deactivate && outcome.ok);
+                    // Refresh route health on every finished job; enabling routing already
+                    // verified the route is live.
                     state.proxy_alive = if !state.prefs.enabled {
                         None
                     } else if outcome.ok && outcome.enable_routing {
                         Some(true)
                     } else {
-                        Some(proxy_listening(state.prefs.port))
+                        state.proxy_alive
                     };
                     state.last_watch_ms = *s.now_ms;
                     if let Some(report) = &outcome.report {
@@ -331,10 +353,10 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                         }
                     }
                     push_line(state, outcome.summary.clone());
-                    (was_rotate, save)
+                    (clears_limit, deactivate, save)
                 };
                 if save {
-                    save_prefs(s.kernel.slots.get(&STATE).prefs);
+                    save_prefs(&s.kernel.slots.get(&STATE).prefs);
                 }
                 changed = true;
                 if outcome.ok {
@@ -342,23 +364,28 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     if clears_limit {
                         clear_free_limit(s);
                     }
-                    if outcome.restart_engine && s.kernel.slots.get(&STATE).prefs.enabled {
-                        if restart_engine(s) {
-                            crate::status_toast::say(
-                                s,
-                                "Egress router",
-                                "Restarting the local engine so new requests use the new route.",
-                            );
-                        } else {
-                            crate::status_toast::say(
-                                s,
-                                "Egress router",
-                                "Restart Wazi to apply the new route to the local engine.",
-                            );
-                        }
-                    }
                 } else {
                     crate::status_toast::fail(s, "Egress router", &outcome.summary);
+                }
+                let routing_on = s.kernel.slots.get(&STATE).prefs.enabled;
+                if outcome.restart_engine && (deactivate || routing_on) {
+                    if restart_engine(s) {
+                        crate::status_toast::say(
+                            s,
+                            "Egress router",
+                            if deactivate {
+                                "Routing off. Restarting the local engine to go direct."
+                            } else {
+                                "Restarting the local engine so new requests use the new route."
+                            },
+                        );
+                    } else {
+                        crate::status_toast::say(
+                            s,
+                            "Egress router",
+                            "Restart Wazi to apply the new route to the local engine.",
+                        );
+                    }
                 }
                 break;
             }
@@ -366,17 +393,64 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             Err(TryRecvError::Disconnected) => {
                 let state = s.kernel.slots.get_mut(&STATE);
                 state.phase = Phase::Idle;
+                state.watch_rx = None;
                 push_line(state, "The egress worker stopped unexpectedly.".into());
                 changed = true;
                 break;
             }
         }
     }
-    // Automatic rotation: unexpired free-tier hold, routing and auto-rotate on. Uses the raw hold
-    // rather than `free_limit::active`, which also requires no other provider in the catalog;
-    // configured-but-unused providers must not stop the rotation. A fresh limit hit rotates at
-    // once (after a short gap) while failed attempts and relapses back off up to
-    // AUTO_RETRY_MAX_MS.
+    // Background route watchdog: every 8 s while routing is on, a worker thread checks that the
+    // enabled route is still reachable. A dead route shows `Check` in the sidebar/titlebar and a
+    // warning in the status text instead of a stale `On`.
+    if let Some(alive) = {
+        let state = s.kernel.slots.get(&STATE);
+        state.watch_rx.as_ref().and_then(|rx| rx.try_recv().ok())
+    } {
+        let state = s.kernel.slots.get_mut(&STATE);
+        state.watch_rx = None;
+        if state.proxy_alive != Some(alive) {
+            state.proxy_alive = Some(alive);
+            changed = true;
+        }
+    }
+    let watch_start = {
+        let state = s.kernel.slots.get(&STATE);
+        state.loaded
+            && state.prefs.enabled
+            && matches!(state.phase, Phase::Idle)
+            && state.watch_rx.is_none()
+            && now_ms(s).saturating_sub(state.last_watch_ms) >= WATCH_MS
+    };
+    if watch_start {
+        let prefs = s.kernel.slots.get(&STATE).prefs.clone();
+        let (watch_tx, watch_rx) = mpsc::channel::<bool>();
+        let spawned = std::thread::Builder::new()
+            .name("wazi-egress-watch".into())
+            .spawn(move || {
+                let alive = super::worker::egress_alive(&prefs);
+                let _ = watch_tx.send(alive);
+            })
+            .is_ok();
+        let now = now_ms(s);
+        let state = s.kernel.slots.get_mut(&STATE);
+        state.last_watch_ms = now;
+        if spawned {
+            state.watch_rx = Some(watch_rx);
+            tx.wake_after(Duration::from_millis(200));
+        }
+    } else if s.kernel.slots.get(&STATE).watch_rx.is_some() {
+        tx.wake_after(Duration::from_millis(200));
+    } else {
+        let state = s.kernel.slots.get(&STATE);
+        if state.loaded && state.prefs.enabled && matches!(state.phase, Phase::Idle) {
+            let elapsed = now_ms(s).saturating_sub(state.last_watch_ms).max(0);
+            let remaining = WATCH_MS.saturating_sub(elapsed).max(50);
+            tx.wake_after(Duration::from_millis(remaining as u64));
+        }
+    }
+    // Automatic rotation: unexpired free-tier hold, routing and auto-rotate on, WARP backend only
+    // (only WARP has a free-tier limit tied to its rotating egress address).
     let hold = crate::free_limit::hold_reset(s);
     let now = now_ms(s);
     {
@@ -396,32 +470,6 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             && now.saturating_sub(state.last_auto_ms) >= AUTO_STABLE_MS
         {
             state.auto_failures = 0;
-        }
-    }
-    // Local proxy watchdog: while routing is on and no job is running, confirm every 8 s that
-    // WARP's local proxy port is still accepting connections. A dead port shows `Check` in the
-    // sidebar/titlebar and a warning in the status text instead of a stale `On`.
-    let watch = {
-        let state = s.kernel.slots.get(&STATE);
-        if state.loaded && state.prefs.enabled && matches!(state.phase, Phase::Idle) {
-            let elapsed = now.saturating_sub(state.last_watch_ms).max(0);
-            Some(WATCH_MS.saturating_sub(elapsed))
-        } else {
-            None
-        }
-    };
-    if let Some(remaining) = watch {
-        if remaining <= 0 {
-            let state = s.kernel.slots.get_mut(&STATE);
-            let alive = proxy_listening(state.prefs.port);
-            state.last_watch_ms = now;
-            if state.proxy_alive != Some(alive) {
-                state.proxy_alive = Some(alive);
-                changed = true;
-            }
-            tx.wake_after(Duration::from_millis(WATCH_MS as u64));
-        } else {
-            tx.wake_after(Duration::from_millis(remaining as u64));
         }
     }
     let due = {
@@ -444,6 +492,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
         };
         state.loaded
             && state.prefs.enabled
+            && state.prefs.backend == Backend::Warp
             && state.prefs.auto
             && matches!(state.phase, Phase::Idle)
             && hold.is_some()
@@ -457,13 +506,13 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
 }
 
 fn status_text(state: &RouterState) -> String {
-    let prefs = state.prefs;
+    let prefs = &state.prefs;
     let routing = if prefs.enabled { "On" } else { "Off" };
     let auto = if prefs.auto { "On" } else { "Off" };
     let watch = if prefs.enabled && state.proxy_alive == Some(false) {
         format!(
-            "\nLocal proxy 127.0.0.1:{} is not listening. Reconnect Cloudflare WARP, then Refresh or turn Routing on again.",
-            prefs.port
+            "\nThe {} route is not reachable. Check it and turn Routing off and on again.",
+            prefs.backend.label()
         )
     } else {
         String::new()
@@ -482,35 +531,61 @@ fn status_text(state: &RouterState) -> String {
     };
     let Some(report) = &state.report else {
         return format!(
-            "Routing {routing} · Auto-rotate {auto}\nOpen Refresh to check WARP status.{watch}{trusted}"
+            "Backend {} · Routing {routing}\nOpen Refresh to check the route.{watch}{trusted}",
+            prefs.backend.label()
         );
     };
-    if report.cli.is_none() {
-        return format!(
-            "Cloudflare WARP is not installed yet.\nRouting {routing} · Auto-rotate {auto} · 127.0.0.1:{}{watch}{trusted}",
-            prefs.port
-        );
-    }
-    let conn = if report.connected { "Connected" } else { "Disconnected" };
-    let ip = if report.ip.is_empty() { "—".to_owned() } else { report.ip.clone() };
-    let warp = if report.warp.is_empty() { "—".to_owned() } else { report.warp.clone() };
-    let managed = if report.managed { " (organization managed)" } else { "" };
     let detail = if report.detail.is_empty() {
         String::new()
     } else {
         format!("\n{}", report.detail)
     };
+    if report.backend == "warp" {
+        let auto_line = format!("Routing {routing} · Auto-rotate {auto}");
+        if report.cli.is_none() {
+            return format!(
+                "Cloudflare WARP is not installed yet.\n{auto_line} · 127.0.0.1:{}{watch}{trusted}",
+                prefs.port
+            );
+        }
+        let conn = if report.connected { "Connected" } else { "Disconnected" };
+        let ip = if report.ip.is_empty() { "—".to_owned() } else { report.ip.clone() };
+        let warp = if report.warp.is_empty() { "—".to_owned() } else { report.warp.clone() };
+        let managed = if report.managed { " (organization managed)" } else { "" };
+        return format!(
+            "WARP {} · {} · {conn}{managed}\n{ip} · warp={warp}\n{auto_line}{detail}{watch}{trusted}",
+            report.version, report.mode
+        );
+    }
+    let conn = if report.connected { "Ready" } else { "Not ready" };
+    let ip = if report.ip.is_empty() { "—".to_owned() } else { report.ip.clone() };
+    let warp = if report.warp.is_empty() { "—".to_owned() } else { report.warp.clone() };
     format!(
-        "WARP {} · {} · {conn}{managed}\n{} · warp={warp}\nRouting {routing} · Auto-rotate {auto}{detail}{watch}{trusted}",
-        report.version, report.mode, ip
+        "{} · {} · {conn}\n{ip} · warp={warp}\nRouting {routing}{detail}{watch}{trusted}",
+        prefs.backend.label(),
+        report.mode
     )
+}
+
+fn backend_hint(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Warp => "Routes the engine through Cloudflare WARP's local proxy. Auto-rotate gets a fresh address when the free limit is hit.",
+        Backend::Proxy => "Send the engine through your own HTTP(S) or SOCKS5 proxy. SOCKS5 runs through a local loopback bridge. Credentials stay on this PC.",
+        Backend::Tor => "Use your system Tor's SOCKS port (default 9050) through a local bridge. Rotation needs Tor's ControlPort (9051) with cookie or password auth.",
+        Backend::WireGuard => "Activate a full-tunnel WireGuard .conf with the system WireGuard for Windows app; the engine then goes direct through that system tunnel.",
+    }
 }
 
 fn card(s: &App, p: &Pal) -> El {
     let k = &kit(p);
     let state = s.kernel.slots.get(&STATE);
     let working = matches!(state.phase, Phase::Busy { .. });
-    let installed = state.report.as_ref().is_some_and(|r| r.cli.is_some());
+    let locked = working || state.prefs.enabled;
+    let installed = match state.prefs.backend {
+        Backend::Warp => state.report.as_ref().is_some_and(|r| r.cli.is_some()),
+        _ => true,
+    };
+    let rotate_allowed = matches!(state.prefs.backend, Backend::Warp | Backend::Tor) && installed;
     let status = status_text(state);
     let tail: Vec<String> = state.lines.iter().rev().take(3).cloned().collect();
     let mut card = widgets::dialog_card(p, DialogKind::Form)
@@ -522,173 +597,248 @@ fn card(s: &App, p: &Pal) -> El {
         .gap(8.0)
         .child(text("Egress router").font(TITLE).color(p.text))
         .child(
-            text("Route this app's AI traffic through Cloudflare WARP's local proxy. \
-                  Rotate to get a fresh egress address when the free limit is hit. \
-                  Nothing else on this PC changes.")
+            text("Route this app's AI traffic through Cloudflare WARP, a proxy, Tor, or a WireGuard tunnel. \
+                  Pick a working backend; Wazi verifies the route before turning it on. Nothing else on this PC changes.")
                 .font(widgets::BODY)
                 .color(p.muted)
                 .wrap()
                 .mb(4.0),
         )
-        .child(
-            text(status)
-                .font(widgets::BODY_MED)
-                .color(p.text)
-                .wrap()
-                .mb(4.0),
-        );
+        .child(text(status).font(widgets::BODY_MED).color(p.text).wrap().mb(4.0));
     for line in tail.iter().rev() {
         card = card.child(text(line.clone()).font(widgets::BODY).color(p.muted).wrap());
     }
+    // Backend selector.
+    let mut backend_row = row().mt(6.0).w_full().center_y().gap(6.0);
+    for backend in Backend::ALL {
+        let selected = state.prefs.backend == backend;
+        backend_row = backend_row.child(
+            widgets::button(backend.label(), if selected { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                .disabled(locked)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    if busy(s) {
+                        return;
+                    }
+                    let state = s.kernel.slots.get_mut(&STATE);
+                    if state.prefs.enabled || state.prefs.backend == backend {
+                        return;
+                    }
+                    state.prefs.backend = backend;
+                    state.report = None;
+                    state.lines.clear();
+                    state.proxy_alive = None;
+                    save_prefs(&state.prefs);
+                    spawn_job(s, Job::Status);
+                })
+                .build(k)
+                .key(format!("wazi-egress-backend-{}", backend.key())),
+        );
+    }
     card = card
-        .child(
-            row()
-                .mt(8.0)
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .child(
-                    widgets::button("Refresh", ButtonVariant::Ghost)
-                        .disabled(working)
-                        .on_press(|s: &mut App, _tx: &mut Tx| {
-                            spawn_job(s, Job::Status);
-                        })
-                        .build(k)
-                        .key("wazi-egress-refresh"),
-                )
-                .children(installed.then(|| {
-                    widgets::button("Rotate IP", ButtonVariant::Contrast)
-                        .disabled(working)
-                        .on_press(|s: &mut App, _tx: &mut Tx| {
-                            spawn_job(s, Job::Rotate { auto: false });
-                        })
-                        .build(k)
-                        .key("wazi-egress-rotate")
-                }))
-                .children((!installed).then(|| {
-                    widgets::button("Install Cloudflare WARP", ButtonVariant::Contrast)
-                        .disabled(working)
-                        .on_press(|s: &mut App, _tx: &mut Tx| {
-                            spawn_job(s, Job::Install);
-                        })
-                        .build(k)
-                        .key("wazi-egress-install")
-                }))
-                .child(spacer())
-                .child(
-                    widgets::button("Restart engine", ButtonVariant::Ghost)
-                        .disabled(working)
-                        .on_press(|s: &mut App, _tx: &mut Tx| {
-                            if busy(s) {
-                                return;
+        .child(backend_row)
+        .child(text(backend_hint(state.prefs.backend)).font(widgets::BODY).color(p.muted).wrap());
+    // Backend configuration fields.
+    match state.prefs.backend {
+        Backend::Proxy => {
+            card = card.child(
+                TextInput::new(&state.proxy_edit)
+                    .width(None)
+                    .placeholder("http://host:port or socks5://user:pass@host:port")
+                    .label("Proxy URL")
+                    .disabled(locked)
+                    .on_edit_opt(|s: &mut App| Some(&mut s.kernel.slots.get_mut(&STATE).proxy_edit))
+                    .on_change(|s: &mut App, _tx: &mut Tx| {
+                        let state = s.kernel.slots.get_mut(&STATE);
+                        state.prefs.proxy = state.proxy_edit.text.trim().to_owned();
+                        save_prefs(&state.prefs);
+                    })
+                    .build(k)
+                    .key("wazi-egress-proxy"),
+            );
+        }
+        Backend::Tor => {
+            card = card.child(
+                TextInput::new(&state.tor_port_edit)
+                    .width(None)
+                    .placeholder("9050")
+                    .label("Tor SOCKS port")
+                    .disabled(locked)
+                    .on_edit_opt(|s: &mut App| Some(&mut s.kernel.slots.get_mut(&STATE).tor_port_edit))
+                    .on_change(|s: &mut App, _tx: &mut Tx| {
+                        let state = s.kernel.slots.get_mut(&STATE);
+                        if let Ok(port) = state.tor_port_edit.text.trim().parse::<u16>()
+                            && port != 0
+                        {
+                            state.prefs.tor_port = port;
+                            save_prefs(&state.prefs);
+                        }
+                    })
+                    .build(k)
+                    .key("wazi-egress-tor-port"),
+            );
+        }
+        Backend::WireGuard => {
+            card = card.child(
+                TextInput::new(&state.wg_edit)
+                    .width(None)
+                    .placeholder(r"C:\Users\you\wg-full-tunnel.conf")
+                    .label("WireGuard config path")
+                    .disabled(locked)
+                    .on_edit_opt(|s: &mut App| Some(&mut s.kernel.slots.get_mut(&STATE).wg_edit))
+                    .on_change(|s: &mut App, _tx: &mut Tx| {
+                        let state = s.kernel.slots.get_mut(&STATE);
+                        let next = state.wg_edit.text.trim().to_owned();
+                        if state.prefs.wg_config != next {
+                            state.prefs.wg_config = next;
+                            if !state.prefs.enabled {
+                                state.prefs.wg_tunnel.clear();
+                                state.prefs.wg_started = false;
                             }
-                            if restart_engine(s) {
-                                crate::status_toast::say(
-                                    s,
-                                    "Egress router",
-                                    "Restarting the local engine.",
-                                );
-                            } else {
-                                crate::status_toast::say(
-                                    s,
-                                    "Egress router",
-                                    "No bundled engine to restart. Restart Wazi to apply routing.",
-                                );
-                            }
-                        })
-                        .build(k)
-                        .key("wazi-egress-restart"),
-                ),
-        )
+                            save_prefs(&state.prefs);
+                        }
+                    })
+                    .build(k)
+                    .key("wazi-egress-wg-config"),
+            );
+        }
+        Backend::Warp => {}
+    }
+    // Action row.
+    let mut actions = row()
+        .mt(8.0)
+        .w_full()
+        .center_y()
+        .gap(6.0)
         .child(
-            row()
-                .mt(2.0)
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .child(
-                    widgets::button(
-                        if state.prefs.enabled { "Routing · On" } else { "Routing · Off" },
-                        ButtonVariant::Ghost,
-                    )
+            widgets::button("Refresh", ButtonVariant::Ghost)
+                .disabled(working)
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    spawn_job(s, Job::Status);
+                })
+                .build(k)
+                .key("wazi-egress-refresh"),
+        );
+    if rotate_allowed {
+        actions = actions.child(
+            widgets::button("Rotate IP", ButtonVariant::Contrast)
+                .disabled(working)
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    spawn_job(s, Job::Rotate { auto: false });
+                })
+                .build(k)
+                .key("wazi-egress-rotate"),
+        );
+    }
+    if state.prefs.backend == Backend::Warp && !installed {
+        actions = actions.child(
+            widgets::button("Install Cloudflare WARP", ButtonVariant::Contrast)
+                .disabled(working)
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    spawn_job(s, Job::Install);
+                })
+                .build(k)
+                .key("wazi-egress-install"),
+        );
+    }
+    card = card.child(
+        actions
+            .child(spacer())
+            .child(
+                widgets::button("Restart engine", ButtonVariant::Ghost)
                     .disabled(working)
                     .on_press(|s: &mut App, _tx: &mut Tx| {
                         if busy(s) {
                             return;
                         }
-                        if s.kernel.slots.get(&STATE).prefs.enabled {
-                            let restore = {
-                                let state = s.kernel.slots.get_mut(&STATE);
-                                state.prefs.enabled = false;
-                                state.proxy_alive = None;
-                                let restore = state.prefs.trusted_restore;
-                                state.prefs.trusted_restore = 0;
-                                save_prefs(state.prefs);
-                                restore
-                            };
-                            if restore != 0 {
-                                // Put WARP's trusted-network auto-off back the way the user had it.
-                                let _ = std::thread::Builder::new()
-                                    .name("wazi-egress-trusted".into())
-                                    .spawn(move || {
-                                        if let Some(cli) = super::worker::resolve_cli() {
-                                            super::worker::restore_trusted_warp(&cli, restore);
-                                        }
-                                    });
-                            }
-                            if restart_engine(s) {
-                                crate::status_toast::say(
-                                    s,
-                                    "Egress router",
-                                    "Routing off. Restarting the local engine to go direct.",
-                                );
-                            } else {
-                                crate::status_toast::say(
-                                    s,
-                                    "Egress router",
-                                    "Routing off. Restart Wazi to apply it to the engine.",
-                                );
-                            }
-                        } else if spawn_job(s, Job::Enable) {
+                        if restart_engine(s) {
+                            crate::status_toast::say(s, "Egress router", "Restarting the local engine.");
+                        } else {
                             crate::status_toast::say(
                                 s,
                                 "Egress router",
-                                "Checking Cloudflare WARP before turning routing on.",
+                                "No bundled engine to restart. Restart Wazi to apply routing.",
                             );
                         }
                     })
                     .build(k)
-                    .key("wazi-egress-routing"),
-                )
-                .child(
-                    widgets::button(
-                        if state.prefs.auto {
-                            "Auto-rotate · On"
-                        } else {
-                            "Auto-rotate · Off"
-                        },
-                        ButtonVariant::Ghost,
-                    )
-                    .disabled(working)
-                    .on_press(|s: &mut App, _tx: &mut Tx| {
-                        if busy(s) {
-                            return;
-                        }
-                        let state = s.kernel.slots.get_mut(&STATE);
-                        state.prefs.auto = !state.prefs.auto;
-                        save_prefs(state.prefs);
-                    })
-                    .build(k)
-                    .key("wazi-egress-auto"),
-                )
-                .child(spacer())
-                .child(
-                    widgets::button("Done", ButtonVariant::Contrast)
-                        .on_press(|s: &mut App, tx: &mut Tx| close(s, tx))
-                        .build(k)
-                        .key("wazi-egress-done")
-                        .autofocus(),
-                ),
+                    .key("wazi-egress-restart"),
+            ),
+    );
+    // Bottom row: routing toggle, auto-rotate (WARP only), Done.
+    let mut bottom = row().mt(2.0).w_full().center_y().gap(6.0).child(
+        widgets::button(
+            if state.prefs.enabled { "Routing · On" } else { "Routing · Off" },
+            ButtonVariant::Ghost,
+        )
+        .disabled(working)
+        .on_press(|s: &mut App, _tx: &mut Tx| {
+            if busy(s) {
+                return;
+            }
+            let enabled = s.kernel.slots.get(&STATE).prefs.enabled;
+            if enabled {
+                let (restore, wireguard) = {
+                    let state = s.kernel.slots.get_mut(&STATE);
+                    let restore = state.prefs.trusted_restore;
+                    let wireguard = if state.prefs.wg_started && !state.prefs.wg_tunnel.is_empty() {
+                        Some(state.prefs.wg_tunnel.clone())
+                    } else {
+                        None
+                    };
+                    state.prefs.enabled = false;
+                    state.prefs.trusted_restore = 0;
+                    state.prefs.wg_started = false;
+                    state.prefs.wg_tunnel.clear();
+                    state.proxy_alive = None;
+                    state.watch_rx = None;
+                    save_prefs(&state.prefs);
+                    (restore, wireguard)
+                };
+                if spawn_job(s, Job::Deactivate { restore_trusted: restore, wireguard }) {
+                    crate::status_toast::say(
+                        s,
+                        "Egress router",
+                        "Routing off. Stopping the route and restarting the local engine…",
+                    );
+                }
+            } else if spawn_job(s, Job::Enable) {
+                let label = s.kernel.slots.get(&STATE).prefs.backend.label();
+                crate::status_toast::say(
+                    s,
+                    "Egress router",
+                    format!("Checking {label} before turning routing on."),
+                );
+            }
+        })
+        .build(k)
+        .key("wazi-egress-routing"),
+    );
+    if state.prefs.backend == Backend::Warp {
+        bottom = bottom.child(
+            widgets::button(
+                if state.prefs.auto { "Auto-rotate · On" } else { "Auto-rotate · Off" },
+                ButtonVariant::Ghost,
+            )
+            .disabled(working)
+            .on_press(|s: &mut App, _tx: &mut Tx| {
+                if busy(s) {
+                    return;
+                }
+                let state = s.kernel.slots.get_mut(&STATE);
+                state.prefs.auto = !state.prefs.auto;
+                save_prefs(&state.prefs);
+            })
+            .build(k)
+            .key("wazi-egress-auto"),
         );
-    card
+    }
+    card.child(
+        bottom.child(spacer()).child(
+            widgets::button("Done", ButtonVariant::Contrast)
+                .on_press(|s: &mut App, tx: &mut Tx| close(s, tx))
+                .build(k)
+                .key("wazi-egress-done")
+                .autofocus(),
+        ),
+    )
 }
