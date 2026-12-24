@@ -1,13 +1,21 @@
-# Wazi Code 0.5.1 • Windows x64 preview
+# Wazi Code 0.6.0 • Windows x64 preview
 
 Created by **zyfex : Lfr studios**
 I build business automations and websites. [Visit Lfr studios](https://lfrstudio.pages.dev/)
 
 Independent MIT-licensed desktop fork of [OpenCode Rune](https://github.com/anomalyco/opencode-rune/tree/015fd9139798e77a7f8a1de9cf5e7d4be256acb8). The Rust desktop uses the OpenCode v2 service for tools, session history, file edits, permissions and authentication. See [the portable guide](wazi/START-HERE.txt) for first use.
 
-## Version 0.5
+## Version 0.6
 
 See LOCAL-BUILD.txt for the local build launcher and wazi/START-HERE.txt for first use. The draft header, starter shelf and session tabs live in apps/desktop/src/wazi.rs and apps/desktop/src/shell/view. Browser navigation guards are in plugins/browser/mcp.js.
+
+## What changed in 0.6.0
+
+This release rebuilds the two network features on one shared set of Cloudflare WARP helpers.
+
+- **Reset usage is now a Rust worker inside the app.** Pressing Reset usage closes Wazi Code and runs `Wazi Code.exe --usage-reset-worker <config>` in the console instead of a long PowerShell script. The worker waits for the app to exit, stops the bundled engine, checks free usage with the bundled CLI on a throwaway profile (two clear `WC_OK` replies out of three tries), and rotates Cloudflare WARP only when needed. It prefers WARP's local proxy route, falls back to WARP's current system mode only when a direct trace confirms `warp=on`, tries up to three fresh registrations with backoff (4–6 s, then 8–10 s), and verifies the new address actually changed and still reports `warp=on` before checking usage again. Organization-managed WARP registrations are never rotated.
+- **Reset usage only clears the saved free sign-in after verified success.** The `opencode` auth entry and matching engine database rows are backed up and removed only once free usage is confirmed working on the current or new address. A failed reset reconnects WARP, keeps the saved sign-in and free-limit panel, and still reopens Wazi Code. A small PowerShell supervisor reopens the app and records a failure if the worker itself dies before reporting a result, so a failed reset never leaves the app closed.
+- **Egress router now watches its local proxy.** While Routing is on, Wazi checks every 8 seconds that WARP's local proxy port is still accepting connections, and re-checks after every router job. If the port stops listening, the sidebar and titlebar change from `On` to `Check` (warning color and dot) and the status text names the port that is not listening. Turning Routing off clears the warning, and the indicator returns to `On` automatically when the port answers again.
 
 ## What changed in 0.5.1
 
@@ -23,9 +31,9 @@ Extract the portable ZIP completely and run **Wazi Code.exe**. Use a trusted pro
 
 Choose **Task guides** in a new draft. A profile stays active for this window. A skill applies to one normal prompt. Both send extra text to the selected provider. Standard with no skill sends your original text alone. To edit preferences without a build, change Wazi.profile.md beside the running executable, save in UTF-8 under 16 KiB and select Every message and Load my instructions. Keep credentials out of this file.
 
-When the free-message limit replaces the composer, press **Reset usage** beside **Connect**. Wazi Code closes, opens a console, rotates the Cloudflare WARP address, clears stored sign-in and checks free usage on the new address with the bundled CLI. Still limited? The console keeps rotating and checking. Once free usage works, Wazi Code reopens and sends `continue` in the same chat. Cloudflare WARP is required; the console can install it. If WARP is in local proxy mode on port 40000, Wazi Code reopens through that local proxy.
+When the free-message limit replaces the composer, press **Reset usage** beside **Connect**. Wazi Code closes and opens a console running its built-in reset worker (`--usage-reset-worker`). The worker stops the bundled engine, checks whether free usage works on the current address with the bundled CLI on a throwaway profile, and rotates the Cloudflare WARP address when it does not. Still limited? It tries up to three fresh WARP registrations with short backoff and checks each new address. Only after free usage is verified working does it clear the saved free-tier sign-in (with a backup under `%APPDATA%\wazi-code\backups\`). Wazi Code always reopens afterwards and sends `continue` in the same chat; on failure the saved sign-in and free-limit panel stay. Cloudflare WARP is required; the console can install it. If WARP is in local proxy mode on port 40000, Wazi Code reopens through that local proxy. See `apps/desktop/src/usage_reset.rs` and `apps/desktop/src/usage_reset_worker.rs`.
 
-The **Egress router** in the sidebar footer (or the compact **Egress** button in the titlebar) is the in-app alternative for routing the bundled engine's AI traffic through Cloudflare WARP's local proxy (`127.0.0.1:40000`), without closing Wazi. It can install WARP from Cloudflare's official MSI (signature-verified, elevated install), turn routing on only after the route through the local proxy is confirmed, rotate the WARP registration until the egress address actually changes, and — with Auto-rotate on — do that automatically when the free-limit panel would appear, then restart the bundled engine. Failed automatic attempts back off up to 10 minutes; organization-managed registrations are never rotated. If WARP reports Connected but traffic does not pass through the proxy, Wazi reconnects WARP once and shows the probe reason if it still fails. After a confirmed address change, Wazi clears only the saved free sign-in (`opencode` rows in the isolated engine database and legacy `auth.json`; other providers are kept and removed rows are backed up under `%APPDATA%\wazi-code\backups\`) before restarting the engine. See `apps/desktop/src/wazi_router.rs` and `apps/desktop/src/wazi_router/worker.rs`.
+The **Egress router** in the sidebar footer (or the compact **Egress** button in the titlebar) is the in-app alternative for routing the bundled engine's AI traffic through Cloudflare WARP's local proxy (`127.0.0.1:40000`), without closing Wazi. It can install WARP from Cloudflare's official MSI (signature-verified, elevated install), turn routing on only after the route through the local proxy is confirmed, rotate the WARP registration until the egress address actually changes, and — with Auto-rotate on — do that automatically when the free-limit panel would appear, then restart the bundled engine. Failed automatic attempts back off up to 10 minutes; organization-managed registrations are never rotated. If WARP reports Connected but traffic does not pass through the proxy, Wazi reconnects WARP once and shows the probe reason if it still fails. While Routing is on, an 8-second watchdog checks that the local proxy is still listening; if it stops, the sidebar and titlebar show **Check** (with a warning dot) and the dialog names the port that is not listening. After a confirmed address change, Wazi clears only the saved free sign-in (`opencode` rows in the isolated engine database and legacy `auth.json`; other providers are kept and removed rows are backed up under `%APPDATA%\wazi-code\backups\`) before restarting the engine. See `apps/desktop/src/wazi_router.rs` and `apps/desktop/src/wazi_router/{worker,native}.rs`.
 
 ## What changed in 0.4
 
@@ -46,7 +54,7 @@ The Playground is reserved for explicit developer launches. The app now offers e
 | Change | File |
 | --- | --- |
 | Library, prompt assembly, profile loader, lower-left footer, draft header and starter shelf | apps/desktop/src/wazi.rs |
-| Reset usage: WARP rotation, auth clearing, free-usage probe and auto-continue | apps/desktop/src/usage_reset.rs; button in session/composer/free_limit.rs |
+| Reset usage: reset worker, supervisor, markers and auto-continue | apps/desktop/src/usage_reset.rs, usage_reset_worker.rs; button in session/composer/free_limit.rs |
 | Egress router: WARP install/rotate, route probe, engine proxy env, engine restart | apps/desktop/src/wazi_router.rs and wazi_router/{worker,native}.rs; sidecar `shell_env.rs` applies `apply_env`; `restart_service` in sidecar `mod.rs` |
 | Isolated engine folders (`engine/config`, `engine/data`, `engine/state`) | apps/desktop/src/workspace/system/dirs.rs; sidecar `shell_env.rs` and `cli.rs` |
 | Built-in text and skill licenses | wazi/skills/ |

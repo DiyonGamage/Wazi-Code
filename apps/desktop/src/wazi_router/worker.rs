@@ -56,7 +56,7 @@ fn sleep_ms(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-fn resolve_cli() -> Option<PathBuf> {
+pub(crate) fn resolve_cli() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
     {
@@ -112,7 +112,7 @@ fn warp_json(cli: &Path, args: &[&str]) -> Option<Value> {
     serde_json::from_str(&stdout[start..]).ok()
 }
 
-fn warp_connected(cli: &Path) -> bool {
+pub(crate) fn warp_connected(cli: &Path) -> bool {
     if let Some(status) = warp_json(cli, &["status"]) {
         return status["status"].as_str() == Some("Connected");
     }
@@ -120,7 +120,7 @@ fn warp_connected(cli: &Path) -> bool {
     out.contains("Connected") && !out.contains("Disconnected")
 }
 
-fn warp_managed(cli: &Path) -> Option<bool> {
+pub(crate) fn warp_managed(cli: &Path) -> Option<bool> {
     warp_json(cli, &["registration", "show"]).and_then(|v| v["managed"].as_bool())
 }
 
@@ -130,6 +130,30 @@ fn warp_registered(cli: &Path) -> bool {
             || reg.get("device_id").and_then(Value::as_str).is_some_and(|v| !v.is_empty());
     }
     warp(cli, &["registration", "show"]).0
+}
+
+/// How Cloudflare WARP is currently configured to carry traffic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WarpMode {
+    /// Local proxy mode, listening on the given loopback port while connected.
+    Proxy(u16),
+    /// System-wide or DNS-only mode name reported by `warp-cli settings`.
+    Other(String),
+}
+
+pub(crate) fn warp_mode(cli: &Path) -> Option<WarpMode> {
+    let settings = warp_json(cli, &["settings"])?;
+    let s = &settings["settings"];
+    let mode = s["operation_mode"].as_str().unwrap_or("");
+    if mode == "proxy" {
+        let port = s["proxy_port"]
+            .as_u64()
+            .filter(|port| (1..=65535).contains(port))
+            .unwrap_or(40000) as u16;
+        Some(WarpMode::Proxy(port))
+    } else {
+        Some(WarpMode::Other(mode.to_owned()))
+    }
 }
 
 fn configure_proxy(cli: &Path, port: u16) -> Result<(), String> {
@@ -167,19 +191,29 @@ fn configure_proxy(cli: &Path, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// Applies local proxy mode and port, retrying once after a short pause because the WARP
+/// daemon can briefly reject settings right after a fresh registration.
+pub(crate) fn configure_proxy_retry(cli: &Path, port: u16) -> Result<(), String> {
+    if configure_proxy(cli, port).is_err() {
+        sleep_ms(1_200);
+        configure_proxy(cli, port)?;
+    }
+    Ok(())
+}
+
 fn curl_program() -> &'static str {
     if cfg!(windows) { "curl.exe" } else { "curl" }
 }
 
 /// A complete trace reply: the address Cloudflare saw and its WARP verdict (`on`, `off`, `plus`, …).
 #[derive(Clone, Debug, Default)]
-struct Trace {
-    ip: String,
-    warp: String,
+pub(crate) struct Trace {
+    pub(crate) ip: String,
+    pub(crate) warp: String,
 }
 
 impl Trace {
-    fn is_warp(&self) -> bool {
+    pub(crate) fn is_warp(&self) -> bool {
         trace_ok(&self.ip, &self.warp)
     }
 }
@@ -220,16 +254,29 @@ fn sentence(text: &str) -> String {
     }
 }
 
-/// First choice: probe through the local WARP proxy in-process with ureq. This works even when
-/// `curl.exe` is missing or when inherited proxy variables point somewhere else.
-fn probe_ureq(port: u16, timeout: Duration) -> Result<Trace, String> {
-    let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{port}"))
-        .map_err(|err| format!("invalid local proxy address: {}", brief(&err.to_string())))?;
-    let config = net_trust::agent_config()
-        .proxy(Some(proxy))
+/// Which way a probe leaves this machine: through WARP's local proxy or directly (where WARP in
+/// a system-wide mode still carries the traffic, confirmed by the trace's `warp=` field).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Proxy(u16),
+    Direct,
+}
+
+/// First choice: probe in-process with ureq. With a proxy this works even when `curl.exe` is
+/// missing or inherited proxy variables point somewhere else; `Direct` clears any proxy.
+fn probe_ureq(route: Route, timeout: Duration) -> Result<Trace, String> {
+    let base = net_trust::agent_config()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(0);
+    let config = match route {
+        Route::Proxy(port) => {
+            let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{port}"))
+                .map_err(|err| format!("invalid local proxy address: {}", brief(&err.to_string())))?;
+            base.proxy(Some(proxy))
+        }
+        Route::Direct => base.proxy(None),
+    };
     let agent = net_trust::build_agent(config.build());
     let mut response = agent
         .get(TRACE_URL)
@@ -277,12 +324,10 @@ fn with_stderr(reason: String, stderr: &str) -> String {
     }
 }
 
-/// Fallback probe through curl, with every inherited proxy variable removed so only `-x` is used.
-fn probe_curl(port: u16, scheme: &str, timeout: Duration) -> Result<Trace, String> {
-    let proxy = format!("{scheme}://127.0.0.1:{port}");
+/// Fallback probe through curl, with every inherited proxy variable removed so only `-x` is used
+/// (or nothing at all for a direct probe).
+fn probe_curl(route: Route, scheme: &str, timeout: Duration) -> Result<Trace, String> {
     let secs = timeout.as_secs_f64().ceil().clamp(1.0, 30.0) as u64;
-    let max_time = secs.to_string();
-    let connect_timeout = secs.min(4).to_string();
     let mut command = hidden_command(curl_program());
     for key in [
         "ALL_PROXY",
@@ -296,23 +341,31 @@ fn probe_curl(port: u16, scheme: &str, timeout: Duration) -> Result<Trace, Strin
     ] {
         command.env_remove(key);
     }
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "--max-time".into(),
+        secs.to_string(),
+        "--connect-timeout".into(),
+        secs.min(4).to_string(),
+        "--noproxy".into(),
+        match route {
+            Route::Proxy(_) => String::new(),
+            Route::Direct => "*".into(),
+        },
+    ];
+    if let Route::Proxy(port) = route {
+        args.push("-x".into());
+        args.push(format!("{scheme}://127.0.0.1:{port}"));
+    }
+    args.extend([
+        "-H".into(),
+        "User-Agent: wazi-egress-probe".into(),
+        "-w".into(),
+        "\n__wazi_http=%{http_code}__".into(),
+        TRACE_URL.into(),
+    ]);
     let output = command
-        .args([
-            "-sS",
-            "--max-time",
-            max_time.as_str(),
-            "--connect-timeout",
-            connect_timeout.as_str(),
-            "--noproxy",
-            "",
-            "-x",
-            proxy.as_str(),
-            "-H",
-            "User-Agent: wazi-egress-probe",
-            "-w",
-            "\n__wazi_http=%{http_code}__",
-            TRACE_URL,
-        ])
+        .args(&args)
         .output()
         .map_err(|err| format!("could not start {}: {}", curl_program(), brief(&err.to_string())))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -352,26 +405,26 @@ fn attempt_timeout(deadline: Instant, max_each: Duration) -> Option<Duration> {
     Some(remaining.min(max_each))
 }
 
-/// One route probe round: the built-in HTTP client first, then curl over HTTP and SOCKS5h. Returns
-/// the first complete Cloudflare trace, or a combined reason naming what each transport saw.
-fn probe_route(port: u16, deadline: Instant, max_each: Duration) -> Result<Trace, String> {
+/// One route probe round: the built-in HTTP client first, then curl fallbacks. Returns the first
+/// complete Cloudflare trace, or a combined reason naming what each transport saw.
+pub(crate) fn probe_route(route: Route, deadline: Instant, max_each: Duration) -> Result<Trace, String> {
     let mut failures: Vec<String> = Vec::new();
     if let Some(timeout) = attempt_timeout(deadline, max_each) {
-        match probe_ureq(port, timeout) {
+        match probe_ureq(route, timeout) {
             Ok(trace) => return Ok(trace),
             Err(err) => failures.push(format!("built-in HTTP client: {err}")),
         }
     }
-    if let Some(timeout) = attempt_timeout(deadline, max_each) {
-        match probe_curl(port, "http", timeout) {
-            Ok(trace) => return Ok(trace),
-            Err(err) => failures.push(format!("curl over HTTP proxy: {err}")),
-        }
-    }
-    if let Some(timeout) = attempt_timeout(deadline, max_each) {
-        match probe_curl(port, "socks5h", timeout) {
-            Ok(trace) => return Ok(trace),
-            Err(err) => failures.push(format!("curl over SOCKS5 proxy: {err}")),
+    let curls: &[(&str, &str)] = match route {
+        Route::Proxy(_) => &[("http", "curl over HTTP proxy"), ("socks5h", "curl over SOCKS5 proxy")],
+        Route::Direct => &[("", "curl direct")],
+    };
+    for &(scheme, label) in curls {
+        if let Some(timeout) = attempt_timeout(deadline, max_each) {
+            match probe_curl(route, scheme, timeout) {
+                Ok(trace) => return Ok(trace),
+                Err(err) => failures.push(format!("{label}: {err}")),
+            }
         }
     }
     if failures.is_empty() {
@@ -381,25 +434,25 @@ fn probe_route(port: u16, deadline: Instant, max_each: Duration) -> Result<Trace
     }
 }
 
-struct Verdict {
-    trace: Trace,
-    detail: String,
+pub(crate) struct Verdict {
+    pub(crate) trace: Trace,
+    pub(crate) detail: String,
 }
 
 impl Verdict {
-    fn route_ok(&self) -> bool {
+    pub(crate) fn route_ok(&self) -> bool {
         self.trace.is_warp()
     }
 }
 
 /// Keeps probing until the route is confirmed through WARP or the budget runs out, so a WARP
 /// client that has just connected but has not finished setting up its tunnel gets time to settle.
-fn verify_route(port: u16, budget: Duration, max_each: Duration) -> Verdict {
+pub(crate) fn verify_route(route: Route, budget: Duration, max_each: Duration) -> Verdict {
     let deadline = Instant::now() + budget;
     let mut trace = Trace::default();
     let mut detail;
     loop {
-        match probe_route(port, deadline, max_each) {
+        match probe_route(route, deadline, max_each) {
             Ok(found) => {
                 if found.is_warp() {
                     return Verdict {
@@ -407,10 +460,16 @@ fn verify_route(port: u16, budget: Duration, max_each: Duration) -> Verdict {
                         detail: String::new(),
                     };
                 }
-                detail = format!(
-                    "Traffic reached 127.0.0.1:{port} but not Cloudflare WARP (warp={}).",
-                    if found.warp.is_empty() { "missing" } else { &found.warp }
-                );
+                detail = match route {
+                    Route::Proxy(port) => format!(
+                        "Traffic reached 127.0.0.1:{port} but not Cloudflare WARP (warp={}).",
+                        if found.warp.is_empty() { "missing" } else { &found.warp }
+                    ),
+                    Route::Direct => format!(
+                        "Traffic reached the internet without Cloudflare WARP (warp={}).",
+                        if found.warp.is_empty() { "missing" } else { &found.warp }
+                    ),
+                };
                 trace = found;
             }
             Err(err) => detail = sentence(&err),
@@ -476,7 +535,7 @@ fn probe_report(report: &mut Report) {
         return;
     }
     match probe_route(
-        report.port,
+        Route::Proxy(report.port),
         Instant::now() + Duration::from_secs(6),
         Duration::from_secs(3),
     ) {
@@ -503,7 +562,38 @@ fn collect_report(cli: Option<&Path>, fallback_port: u16) -> Report {
     report
 }
 
-fn ensure_proxy(cli: &Path, port: u16) -> Result<(), String> {
+/// The route traffic currently takes: WARP's local proxy only when WARP is in proxy mode, is
+/// connected and the port is accepting connections; otherwise the direct path.
+pub(crate) fn current_route(cli: Option<&Path>) -> Route {
+    let Some(cli) = cli else { return Route::Direct };
+    match warp_mode(cli) {
+        Some(WarpMode::Proxy(port)) if warp_connected(cli) && super::proxy_listening(port) => Route::Proxy(port),
+        _ => Route::Direct,
+    }
+}
+
+/// Connects WARP and waits until it reports Connected. Retries the connect command once after a
+/// short pause because the daemon can briefly refuse it.
+pub(crate) fn connect_warp(cli: &Path) -> Result<(), String> {
+    let (ok, first_out) = warp(cli, &["connect"]);
+    if !ok {
+        sleep_ms(3_000);
+        let (retry_ok, retry_out) = warp(cli, &["connect"]);
+        if !retry_ok {
+            let out = if retry_out.trim().is_empty() { first_out } else { retry_out };
+            return Err(format!("WARP refused to connect: {}", out.trim()));
+        }
+    }
+    for _ in 0..28 {
+        if warp_connected(cli) {
+            return Ok(());
+        }
+        sleep_ms(700);
+    }
+    Err("WARP did not reach the connected state.".into())
+}
+
+pub(crate) fn ensure_proxy(cli: &Path, port: u16) -> Result<(), String> {
     if !warp_registered(cli) {
         let mut failure = String::new();
         let mut created = false;
@@ -524,25 +614,7 @@ fn ensure_proxy(cli: &Path, port: u16) -> Result<(), String> {
     }
     configure_proxy(cli, port)?;
     if !warp_connected(cli) {
-        let (ok, _) = warp(cli, &["connect"]);
-        if !ok {
-            sleep_ms(3_000);
-            let (ok, out) = warp(cli, &["connect"]);
-            if !ok {
-                return Err(format!("WARP refused to connect: {}", out.trim()));
-            }
-        }
-    }
-    let mut connected = false;
-    for _ in 0..28 {
-        if warp_connected(cli) {
-            connected = true;
-            break;
-        }
-        sleep_ms(700);
-    }
-    if !connected {
-        return Err("WARP did not reach the connected state.".into());
+        connect_warp(cli)?;
     }
     for _ in 0..20 {
         if super::proxy_listening(port) {
@@ -551,6 +623,54 @@ fn ensure_proxy(cli: &Path, port: u16) -> Result<(), String> {
         sleep_ms(300);
     }
     Err(format!("WARP connected, but its local proxy is not listening on 127.0.0.1:{port}."))
+}
+
+/// Deletes the current WARP registration and requests a fresh one, waiting once and retrying if
+/// Cloudflare initially refuses (it rate-limits registrations after a few resets).
+pub(crate) fn fresh_registration(cli: &Path) -> Result<(), String> {
+    let _ = warp(cli, &["disconnect"]);
+    let _ = warp(cli, &["registration", "delete"]);
+    let (ok, _) = warp(cli, &["registration", "new"]);
+    let ok = if ok {
+        true
+    } else {
+        sleep_ms(4_000);
+        warp(cli, &["registration", "new"]).0
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("Cloudflare refused a new registration (it rate-limits these after a few resets).".into())
+    }
+}
+
+/// Waits for a confirmed WARP trace whose address differs from `before`. Returns the last route
+/// problem as the error text when the budget runs out, which makes failures specific.
+pub(crate) fn wait_new_address(route: Route, before: &str, budget: Duration) -> Result<Trace, String> {
+    let mut last_route;
+    let deadline = Instant::now() + budget;
+    loop {
+        match probe_route(route, deadline, Duration::from_secs(4)) {
+            Ok(trace) if trace.is_warp() && trace.ip != before => return Ok(trace),
+            Ok(trace) if trace.is_warp() => {
+                last_route = format!("the address stayed {}", trace.ip);
+            }
+            Ok(trace) => {
+                last_route = format!(
+                    "traffic reached the internet without WARP (warp={})",
+                    if trace.warp.is_empty() { "missing" } else { &trace.warp }
+                );
+            }
+            Err(err) => last_route = err,
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = (deadline - now).min(Duration::from_millis(800));
+        sleep_ms(wait.as_millis() as u64);
+    }
+    Err(last_route)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -573,9 +693,7 @@ fn engine_data_dirs() -> Vec<PathBuf> {
         push(root.join("data").join("opencode"));
     }
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            push(PathBuf::from(xdg).join("opencode"));
-        }
+        push(PathBuf::from(xdg).join("opencode"));
     }
     if let Some(home) = home_dir() {
         push(home.join(".local").join("share").join("opencode"));
@@ -746,7 +864,7 @@ fn purge_identity_db(db_path: &Path, index: usize) -> Result<bool, String> {
 /// (and the legacy non-isolated copy) and the matching credential/account rows in the engine
 /// database. Other providers' credentials are kept. Affected rows are backed up first
 /// under `%APPDATA%\wazi-code\backups\`. Returns true when anything was removed.
-fn purge_free_identity() -> Result<bool, String> {
+pub(crate) fn purge_free_identity() -> Result<bool, String> {
     let mut removed = false;
     let mut failures: Vec<String> = Vec::new();
     for (index, dir) in engine_data_dirs().into_iter().enumerate() {
@@ -822,7 +940,8 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             enable_routing: false,
         };
     }
-    let before = match probe_route(port, Instant::now() + Duration::from_secs(8), Duration::from_secs(3)) {
+    let route = Route::Proxy(port);
+    let before = match probe_route(route, Instant::now() + Duration::from_secs(8), Duration::from_secs(3)) {
         Ok(trace) if trace.is_warp() => trace.ip,
         Ok(_) => String::new(),
         Err(_) => String::new(),
@@ -837,19 +956,9 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             sleep_ms(backoff * 1000);
         }
         step_text(step, format!("Attempt {attempt} of 3 — requesting a fresh registration…"));
-        let _ = warp(&cli, &["disconnect"]);
-        let _ = warp(&cli, &["registration", "delete"]);
-        let (ok, _) = warp(&cli, &["registration", "new"]);
-        let ok = if ok {
-            true
-        } else {
-            sleep_ms(4_000);
-            warp(&cli, &["registration", "new"]).0
-        };
-        if !ok {
+        if let Err(err) = fresh_registration(&cli) {
             refusals += 1;
-            failure = "Cloudflare refused a new registration (it rate-limits these after a few resets)."
-                .into();
+            failure = err;
             step_text(step, "Cloudflare refused a new registration.");
             if refusals >= 2 {
                 break;
@@ -857,62 +966,29 @@ fn job_rotate(step: &dyn Fn(Msg)) -> Outcome {
             continue;
         }
         refusals = 0;
-        if configure_proxy(&cli, port).is_err() {
-            // The daemon can briefly reject settings right after a new registration; give it one
-            // short retry before abandoning this attempt.
-            sleep_ms(1_200);
-            if let Err(retry_err) = configure_proxy(&cli, port) {
-                failure = retry_err;
-                step_text(step, "Cloudflare WARP proxy settings could not be applied.");
-                continue;
-            }
-        }
-        let (ok, _) = warp(&cli, &["connect"]);
-        if !ok {
-            sleep_ms(3_000);
-            let (ok, _) = warp(&cli, &["connect"]);
-            if !ok {
-                failure = "WARP refused to connect with the new registration.".into();
-                continue;
-            }
-        }
-        step_text(step, "Waiting for the new address…");
-        let mut new_ip = String::new();
-        let mut last_route = String::from("Cloudflare WARP did not report a new address in time");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match probe_route(port, deadline, Duration::from_secs(4)) {
-                Ok(trace) if trace.is_warp() && trace.ip != before => {
-                    new_ip = trace.ip;
-                    break;
-                }
-                Ok(trace) if trace.is_warp() => {
-                    last_route = format!("the address stayed {}", trace.ip);
-                }
-                Ok(trace) => {
-                    last_route = format!(
-                        "traffic reached the internet without WARP (warp={})",
-                        if trace.warp.is_empty() { "missing" } else { &trace.warp }
-                    );
-                }
-                Err(err) => last_route = err,
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let wait = (deadline - now).min(Duration::from_millis(800));
-            sleep_ms(wait.as_millis() as u64);
-        }
-        if new_ip.is_empty() {
-            same_ip += 1;
-            failure = format!("WARP connected, but the new address could not be confirmed: {last_route}.");
-            step_text(step, "The address did not change.");
-            if same_ip >= 2 {
-                break;
-            }
+        if let Err(err) = configure_proxy_retry(&cli, port) {
+            failure = err;
+            step_text(step, "Cloudflare WARP proxy settings could not be applied.");
             continue;
         }
+        if let Err(err) = connect_warp(&cli) {
+            failure = err;
+            step_text(step, "Cloudflare WARP could not connect with the new registration.");
+            continue;
+        }
+        step_text(step, "Waiting for the new address…");
+        let new_ip = match wait_new_address(route, &before, Duration::from_secs(30)) {
+            Ok(trace) => trace.ip,
+            Err(last_route) => {
+                same_ip += 1;
+                failure = format!("WARP connected, but the new address could not be confirmed: {last_route}.");
+                step_text(step, "The address did not change.");
+                if same_ip >= 2 {
+                    break;
+                }
+                continue;
+            }
+        };
         let was = if before.is_empty() { "unknown".to_owned() } else { before.clone() };
         match purge_free_identity() {
             Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
@@ -977,7 +1053,8 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
         return enable_failed(&cli, port, &err, None);
     }
     step_text(step, "Checking the route through Cloudflare WARP…");
-    let mut verdict = verify_route(port, Duration::from_secs(22), PROBE_TIMEOUT);
+    let route = Route::Proxy(port);
+    let mut verdict = verify_route(route, Duration::from_secs(22), PROBE_TIMEOUT);
     if !verdict.route_ok() && warp_connected(&cli) {
         // WARP says connected but nothing answers through its local proxy. A fresh WARP session
         // usually brings the tunnel back, so reconnect once before giving up.
@@ -987,7 +1064,7 @@ fn job_enable(step: &dyn Fn(Msg)) -> Outcome {
         match ensure_proxy(&cli, port) {
             Ok(()) => {
                 step_text(step, "Checking the route again after reconnecting…");
-                verdict = verify_route(port, Duration::from_secs(30), PROBE_TIMEOUT);
+                verdict = verify_route(route, Duration::from_secs(30), PROBE_TIMEOUT);
             }
             Err(err) => return enable_failed(&cli, port, &err, Some(&verdict)),
         }
@@ -1036,6 +1113,55 @@ fn ps_quote_single(value: &str) -> String {
     value.replace('\'', "''")
 }
 
+/// Downloads Cloudflare's official WARP installer, verifies Cloudflare's Authenticode signature,
+/// installs it after the Windows elevation prompt and resolves `warp-cli.exe`. Error text is
+/// written to be shown directly to the user.
+#[cfg(windows)]
+pub(crate) fn install_warp(step: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    step("Downloading Cloudflare WARP (about 69 MB)…");
+    let msi = std::env::temp_dir().join(MSI_NAME);
+    let _ = std::fs::remove_file(&msi);
+    let msi_s = msi.to_string_lossy().into_owned();
+    let (code, _, stderr) = run_full(
+        "curl.exe",
+        &["-L", "--fail", "--max-time", "900", "-o", &msi_s, GA_URL],
+    );
+    let size = std::fs::metadata(&msi).map(|m| m.len()).unwrap_or(0);
+    if code != Some(0) || size < 1_000_000 {
+        let _ = std::fs::remove_file(&msi);
+        return Err(format!("The WARP download failed ({size} bytes received). {}", stderr.trim()));
+    }
+    step("Verifying the Cloudflare signature…");
+    let quoted = ps_quote_single(&msi_s);
+    let sig_script = format!(
+        "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath '{quoted}'; $s.Status; $s.SignerCertificate.Subject"
+    );
+    let (_, sig_out) = run(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &sig_script],
+    );
+    if !sig_out.contains("Valid") || !sig_out.contains("Cloudflare, Inc.") {
+        let _ = std::fs::remove_file(&msi);
+        return Err("The downloaded installer did not pass Cloudflare signature verification.".into());
+    }
+    step("Installing — approve the Windows prompt…");
+    let install_script = format!(
+        "$ErrorActionPreference='Stop'; $p=Start-Process msiexec -Verb RunAs -Wait -PassThru -ArgumentList '/i','\"{quoted}\"','/qn','/norestart'; exit $p.ExitCode"
+    );
+    let (code, _, _) = run_full(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &install_script],
+    );
+    let _ = std::fs::remove_file(&msi);
+    if !matches!(code, Some(0) | Some(3010)) {
+        return Err("Installation was cancelled or declined. Nothing was changed; WARP stays optional.".into());
+    }
+    sleep_ms(3_000);
+    resolve_cli().ok_or_else(|| {
+        "Install finished, but warp-cli.exe was not found yet. Restart Wazi and try again.".into()
+    })
+}
+
 #[cfg(windows)]
 fn job_install(step: &dyn Fn(Msg)) -> Outcome {
     let port = load_prefs().port;
@@ -1059,73 +1185,18 @@ fn job_install(step: &dyn Fn(Msg)) -> Outcome {
             },
         };
     }
-    step_text(step, "Downloading Cloudflare WARP (about 69 MB)…");
-    let msi = std::env::temp_dir().join(MSI_NAME);
-    let _ = std::fs::remove_file(&msi);
-    let msi_s = msi.to_string_lossy().into_owned();
-    let (code, _, stderr) = run_full(
-        "curl.exe",
-        &["-L", "--fail", "--max-time", "900", "-o", &msi_s, GA_URL],
-    );
-    let size = std::fs::metadata(&msi).map(|m| m.len()).unwrap_or(0);
-    if code != Some(0) || size < 1_000_000 {
-        let _ = std::fs::remove_file(&msi);
-        return Outcome {
-            ok: false,
-            summary: format!("The WARP download failed ({size} bytes received). {}", stderr.trim()),
-            report: Some(collect_report(None, port)),
-            restart_engine: false,
-            enable_routing: false,
-        };
-    }
-    step_text(step, "Verifying the Cloudflare signature…");
-    let quoted = ps_quote_single(&msi_s);
-    let sig_script = format!(
-        "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath '{quoted}'; $s.Status; $s.SignerCertificate.Subject"
-    );
-    let (_, sig_out) = run(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", &sig_script],
-    );
-    if !sig_out.contains("Valid") || !sig_out.contains("Cloudflare, Inc.") {
-        let _ = std::fs::remove_file(&msi);
-        return Outcome {
-            ok: false,
-            summary: "The downloaded installer did not pass Cloudflare signature verification.".into(),
-            report: Some(collect_report(None, port)),
-            restart_engine: false,
-            enable_routing: false,
-        };
-    }
-    step_text(step, "Installing — approve the Windows prompt…");
-    let install_script = format!(
-        "$ErrorActionPreference='Stop'; $p=Start-Process msiexec -Verb RunAs -Wait -PassThru -ArgumentList '/i','\"{quoted}\"','/qn','/norestart'; exit $p.ExitCode"
-    );
-    let (code, _, _) = run_full(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", &install_script],
-    );
-    let _ = std::fs::remove_file(&msi);
-    if !matches!(code, Some(0) | Some(3010)) {
-        return Outcome {
-            ok: false,
-            summary: "Installation was cancelled or declined. Nothing was changed; WARP stays optional."
-                .into(),
-            report: Some(collect_report(None, port)),
-            restart_engine: false,
-            enable_routing: false,
-        };
-    }
-    sleep_ms(3_000);
-    let Some(cli) = resolve_cli() else {
-        return Outcome {
-            ok: false,
-            summary: "Install finished, but warp-cli.exe was not found yet. Restart Wazi and try again."
-                .into(),
-            report: Some(collect_report(None, port)),
-            restart_engine: false,
-            enable_routing: false,
-        };
+    let installed = install_warp(&mut |line| step_text(step, line));
+    let cli = match installed {
+        Ok(cli) => cli,
+        Err(summary) => {
+            return Outcome {
+                ok: false,
+                summary,
+                report: Some(collect_report(None, port)),
+                restart_engine: false,
+                enable_routing: false,
+            };
+        }
     };
     step_text(step, "Configuring local proxy mode…");
     match ensure_proxy(&cli, port) {

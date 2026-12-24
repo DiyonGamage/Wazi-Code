@@ -1,4 +1,4 @@
-Wazi Code 0.5.1   /   Windows x64
+Wazi Code 0.6.0   /   Windows x64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
@@ -103,14 +103,21 @@ Browser and connections
 
 Reset usage
   When "You've used today's free messages" replaces the message box,
-  click Reset usage. Wazi closes, opens a console and rotates your
-  Cloudflare WARP address, clears the stored sign-in, then checks whether
-  free usage works on the new address with the bundled CLI. If it is still
-  limited, the console keeps rotating and checking. When free usage works,
-  Wazi reopens and sends "continue" in the same chat. Reset usage needs
-  Cloudflare WARP; the console offers to install it if it is missing.
-  If WARP is in local proxy mode on port 40000, Wazi reopens using that
-  local proxy. Finish sending before resetting: the app closes first.
+  click Reset usage. Wazi closes and opens a console running its built-in
+  reset worker. The worker stops the bundled engine, checks whether free
+  usage works on the current address with the bundled CLI, and rotates
+  your Cloudflare WARP address only when it does not. It prefers WARP's
+  local proxy route and tries up to three fresh registrations with short
+  pauses. Each address is confirmed with two successful CLI checks before
+  it counts. The saved free sign-in is cleared only after free usage is
+  verified working; other providers stay signed in and a backup is kept
+  under %APPDATA%\wazi-code\backups\. Wazi always reopens afterwards and
+  sends "continue" in the same chat. If the reset fails, WARP is
+  reconnected, the saved sign-in and limit panel stay, and Wazi still
+  reopens. Reset usage needs Cloudflare WARP; the console offers to
+  install it if it is missing. If WARP is in local proxy mode on port
+  40000, Wazi reopens using that local proxy. Finish sending before
+  resetting: the app closes first.
 
 Egress router (optional)
   The sidebar footer's Egress router button (or the compact Egress button in
@@ -135,6 +142,24 @@ Egress router (optional)
   10 minutes), and if the free limit comes straight back after a rotation
   the retries slow down the same way. Organization-managed WARP
   registrations are never rotated.
+  While Routing is on, Wazi checks every 8 seconds that WARP's local proxy
+  is still listening, and again after every router job. If the port stops
+  listening, the sidebar and titlebar show "Check" (with a warning dot)
+  and the dialog says the local proxy is not listening. Refresh or turn
+  Routing on again after WARP reconnects; the indicator returns to "On"
+  by itself once the port answers.
+
+New in 0.6.0
+  Reset usage now runs a built-in worker in Wazi Code.exe instead of a
+  long PowerShell script, sharing the Egress router's WARP and route code.
+  It verifies free usage with the bundled CLI on a throwaway profile
+  (two clear successes out of three tries), checks each new WARP address
+  really changed and still reports warp=on, and clears the saved free
+  sign-in only after verified success. Failed resets reconnect WARP,
+  keep the saved sign-in and always reopen Wazi Code; a small supervisor
+  reopens the app even if the worker itself dies. The Egress router now
+  watches its local proxy port every 8 seconds and shows Check when it
+  stops listening, instead of showing a stale On.
 
 New in 0.5.1
   Reset usage and the Egress router are both available in this build. The

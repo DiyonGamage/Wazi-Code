@@ -1,4 +1,5 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use opencode_kernel::{AppOverlays, Feature, KernelBuilder, OverlayRegistration, Slot};
 use opencode_ui::{
@@ -9,11 +10,13 @@ use opencode_ui::{
 use rune::{El, Key, Tx, row, spacer, text};
 use rune_kit::ButtonVariant;
 
-use super::{Job, Msg, Prefs, Report, load_prefs, save_prefs, worker::run_job};
+use super::{Job, Msg, Prefs, Report, load_prefs, proxy_listening, save_prefs, worker::run_job};
 use crate::{App, pickers::PickerHost as _};
 
 const ID: &str = "dialog.wazi.egress";
 const TITLE: rune::TextStyle = rune::TextStyle::new(20.0, 560.0).lh(28.0).tracking(-0.4);
+/// How often the Egress watchdog checks that the local WARP proxy is still accepting connections.
+const WATCH_MS: i64 = 8_000;
 /// First wait between automatic rotation attempts after a failure; doubles up to the cap so a
 /// Cloudflare registration rate-limit is not hammered while the free-tier limit stays active.
 const AUTO_RETRY_MS: i64 = 60_000;
@@ -54,6 +57,11 @@ struct RouterState {
     /// Consecutive misfires (failed rotations and limit hits that returned right after a
     /// successful rotation), for the automatic retry backoff.
     auto_failures: u32,
+    /// Whether the local WARP proxy port accepted a connection on the last watchdog check.
+    /// `None` when routing is off or nothing has been checked yet.
+    proxy_alive: Option<bool>,
+    /// When the local proxy watchdog last checked the port.
+    last_watch_ms: i64,
 }
 
 fn auto_retry_ms(failures: u32) -> i64 {
@@ -129,13 +137,17 @@ fn close(s: &mut App, tx: &mut Tx) {
 pub fn button(s: &App, p: &Pal) -> El {
     let state = s.kernel.slots.get(&STATE);
     let busy = matches!(state.phase, Phase::Busy { .. });
+    let checking = state.prefs.enabled && state.proxy_alive == Some(false);
     let label = if busy {
         "Egress router · working…".to_owned()
+    } else if checking {
+        "Egress router · Check".to_owned()
     } else if state.prefs.enabled {
         "Egress router · On".to_owned()
     } else {
         "Egress router · Off".to_owned()
     };
+    let color = if checking { p.warning } else { p.muted };
     row()
         .key("wazi-egress-button")
         .role("button")
@@ -146,7 +158,7 @@ pub fn button(s: &App, p: &Pal) -> El {
         .h(34.0)
         .radius(8.0)
         .hover(p.hover)
-        .child(text(label).font(widgets::BODY_MED).color(p.muted).truncate())
+        .child(text(label).font(widgets::BODY_MED).color(color).truncate())
         .child(spacer())
         .child(text("›").font(widgets::BODY).color(p.faint))
         .on_press(|s: &mut App, tx: &mut Tx| open(s, tx))
@@ -157,8 +169,11 @@ pub fn button(s: &App, p: &Pal) -> El {
 pub fn titlebar_button(s: &App, p: &Pal, compact: bool) -> El {
     let state = s.kernel.slots.get(&STATE);
     let busy = matches!(state.phase, Phase::Busy { .. });
+    let checking = state.prefs.enabled && state.proxy_alive == Some(false);
     let (dot, label) = if busy {
         (p.warning, "Egress · working…")
+    } else if checking {
+        (p.warning, "Egress · Check")
     } else if state.prefs.enabled {
         (p.success, "Egress · On")
     } else {
@@ -255,12 +270,16 @@ fn restart_engine(_s: &mut App) -> bool {
     crate::servers::sidecar::restart_service()
 }
 
-fn poll(s: &mut App, _now: f64, _tx: &mut Tx) -> bool {
+fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if !s.kernel.slots.get(&STATE).loaded {
         let prefs = load_prefs();
-        s.kernel.slots.get_mut(&STATE).prefs = prefs;
-        s.kernel.slots.get_mut(&STATE).loaded = true;
+        let now = now_ms(s);
+        let state = s.kernel.slots.get_mut(&STATE);
+        state.prefs = prefs;
+        state.loaded = true;
+        state.last_watch_ms = now;
+        state.proxy_alive = prefs.enabled.then(|| proxy_listening(prefs.port));
         changed = true;
     }
     loop {
@@ -285,6 +304,16 @@ fn poll(s: &mut App, _now: f64, _tx: &mut Tx) -> bool {
                     if outcome.ok && outcome.enable_routing {
                         state.prefs.enabled = true;
                     }
+                    // Refresh tool health on every finished job; enabling routing already
+                    // verified the local WARP proxy is listening.
+                    state.proxy_alive = if !state.prefs.enabled {
+                        None
+                    } else if outcome.ok && outcome.enable_routing {
+                        Some(true)
+                    } else {
+                        Some(proxy_listening(state.prefs.port))
+                    };
+                    state.last_watch_ms = *s.now_ms;
                     if let Some(report) = &outcome.report {
                         state.report = Some(report.clone());
                     }
@@ -363,6 +392,32 @@ fn poll(s: &mut App, _now: f64, _tx: &mut Tx) -> bool {
             state.auto_failures = 0;
         }
     }
+    // Local proxy watchdog: while routing is on and no job is running, confirm every 8 s that
+    // WARP's local proxy port is still accepting connections. A dead port shows `Check` in the
+    // sidebar/titlebar and a warning in the status text instead of a stale `On`.
+    let watch = {
+        let state = s.kernel.slots.get(&STATE);
+        if state.loaded && state.prefs.enabled && matches!(state.phase, Phase::Idle) {
+            let elapsed = now.saturating_sub(state.last_watch_ms).max(0);
+            Some(WATCH_MS.saturating_sub(elapsed))
+        } else {
+            None
+        }
+    };
+    if let Some(remaining) = watch {
+        if remaining <= 0 {
+            let state = s.kernel.slots.get_mut(&STATE);
+            let alive = proxy_listening(state.prefs.port);
+            state.last_watch_ms = now;
+            if state.proxy_alive != Some(alive) {
+                state.proxy_alive = Some(alive);
+                changed = true;
+            }
+            tx.wake_after(Duration::from_millis(WATCH_MS as u64));
+        } else {
+            tx.wake_after(Duration::from_millis(remaining as u64));
+        }
+    }
     let due = {
         let state = s.kernel.slots.get(&STATE);
         let elapsed = now.saturating_sub(state.last_auto_ms);
@@ -399,12 +454,22 @@ fn status_text(state: &RouterState) -> String {
     let prefs = state.prefs;
     let routing = if prefs.enabled { "On" } else { "Off" };
     let auto = if prefs.auto { "On" } else { "Off" };
+    let watch = if prefs.enabled && state.proxy_alive == Some(false) {
+        format!(
+            "\nLocal proxy 127.0.0.1:{} is not listening. Reconnect Cloudflare WARP, then Refresh or turn Routing on again.",
+            prefs.port
+        )
+    } else {
+        String::new()
+    };
     let Some(report) = &state.report else {
-        return format!("Routing {routing} · Auto-rotate {auto}\nOpen Refresh to check WARP status.");
+        return format!(
+            "Routing {routing} · Auto-rotate {auto}\nOpen Refresh to check WARP status.{watch}"
+        );
     };
     if report.cli.is_none() {
         return format!(
-            "Cloudflare WARP is not installed yet.\nRouting {routing} · Auto-rotate {auto} · 127.0.0.1:{}",
+            "Cloudflare WARP is not installed yet.\nRouting {routing} · Auto-rotate {auto} · 127.0.0.1:{}{watch}",
             prefs.port
         );
     }
@@ -418,7 +483,7 @@ fn status_text(state: &RouterState) -> String {
         format!("\n{}", report.detail)
     };
     format!(
-        "WARP {} · {} · {conn}{managed}\n{} · warp={warp}\nRouting {routing} · Auto-rotate {auto}{detail}",
+        "WARP {} · {} · {conn}{managed}\n{} · warp={warp}\nRouting {routing} · Auto-rotate {auto}{detail}{watch}",
         report.version, report.mode, ip
     )
 }
@@ -534,8 +599,10 @@ fn card(s: &App, p: &Pal) -> El {
                             return;
                         }
                         if s.kernel.slots.get(&STATE).prefs.enabled {
-                            s.kernel.slots.get_mut(&STATE).prefs.enabled = false;
-                            save_prefs(s.kernel.slots.get(&STATE).prefs);
+                            let state = s.kernel.slots.get_mut(&STATE);
+                            state.prefs.enabled = false;
+                            state.proxy_alive = None;
+                            save_prefs(state.prefs);
                             if restart_engine(s) {
                                 crate::status_toast::say(
                                     s,

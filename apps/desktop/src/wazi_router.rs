@@ -65,12 +65,25 @@ fn save_prefs(prefs: Prefs) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn proxy_listening(port: u16) -> bool {
+pub(crate) fn proxy_listening(port: u16) -> bool {
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn egress_port() -> u16 {
+    load_prefs().port
+}
+
+/// Shared WARP / route / identity helpers used by the Windows Reset usage worker.
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+pub(crate) use worker::{
+    Route, WarpMode, configure_proxy_retry, connect_warp, current_route, ensure_proxy, fresh_registration,
+    install_warp, probe_route, purge_free_identity, resolve_cli, verify_route, wait_new_address,
+    warp_connected, warp_managed, warp_mode,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn clear_router_env(env: &mut BTreeMap<String, String>) {

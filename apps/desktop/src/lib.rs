@@ -241,6 +241,8 @@ mod app;
 mod dialogs;
 mod wazi;
 mod usage_reset;
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+mod usage_reset_worker;
 mod wazi_router;
 mod exports;
 mod kernel;
@@ -492,6 +494,11 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    // Short-lived Windows Reset usage worker: runs in its own console, exits before runtime init.
+    #[cfg(windows)]
+    if usage_reset_worker::run_if_asked() {
+        return;
+    }
     // Short-lived Windows self-trampoline for detached server spawning: exits before any runtime init.
     #[cfg(windows)]
     servers::sidecar::trampoline::run_if_asked();

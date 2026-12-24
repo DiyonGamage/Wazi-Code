@@ -1,10 +1,12 @@
-//! Reset usage: closes Wazi Code, opens a console that rotates the Cloudflare WARP address,
-//! clears stored auth and verifies with the bundled CLI that free usage works again, then
-//! relaunches Wazi Code and sends `continue` in the session that was open.
+//! Reset usage: closes Wazi Code, opens a small console supervisor that runs this executable's
+//! `--usage-reset-worker` mode (which rotates the Cloudflare WARP address using the Egress
+//! router's shared helpers, verifies with the bundled CLI that free usage works again, clears
+//! only the saved free-tier sign-in after verified success, and relaunches Wazi Code), then sends
+//! `continue` in the session that was open.
 //!
 //! Markers live next to the app database (`crate::dirs::data()`):
 //! - `usage-reset-pending.json`: `{ "startedAt": ms, "session": id | null }` written on press.
-//! - `usage-reset-result.json`: `{ "ok": bool, "message": text, "finishedAt": ms }` from the console.
+//! - `usage-reset-result.json`: `{ "ok": bool, "message": text, "finishedAt": ms }` from the worker.
 //! - `usage-reset-continue.json`: `{ "session": id, "startedAt": ms }` armed by a successful result.
 
 use std::path::Path;
@@ -25,7 +27,7 @@ const RESULT_FILE: &str = "usage-reset-result.json";
 const CONTINUE_FILE: &str = "usage-reset-continue.json";
 
 /// A pending marker older than this without a result came from an interrupted reset.
-const PENDING_STALE_MS: i64 = 30 * 60_000;
+const PENDING_STALE_MS: i64 = 45 * 60_000;
 /// How long a restored app waits for the reset session to hydrate before giving up.
 const CONTINUE_TIMEOUT_MS: i64 = 180_000;
 /// How many times a withheld auto-continue submit is retried before stopping.
@@ -84,8 +86,8 @@ pub(crate) fn button(s: &App, p: &Pal) -> El {
         .child(text("Reset usage").font(UI_MED).color(p.on_fill))
 }
 
-/// Reset usage press: write the pending marker, open the reset console, then quit so the console
-/// can stop the engine, clear auth and rotate the address before relaunching.
+/// Reset usage press: write the pending marker, open the reset console, then quit so the worker
+/// can stop the engine, rotate the address and verify free usage before relaunching.
 pub(crate) fn start(s: &mut App, tx: &mut Tx) {
     match spawn(s) {
         Ok(()) => {
@@ -129,16 +131,40 @@ fn spawn_windows(s: &App) -> Result<(), String> {
     let _ = std::fs::remove_file(&result_path);
     let _ = std::fs::remove_file(&continue_path);
 
+    let exe = std::env::current_exe().map_err(|e| format!("Could not locate Wazi Code: {e}"))?;
+    let cwd = std::env::current_dir().map_err(|e| format!("Could not locate the working directory: {e}"))?;
+    let restart_args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let probe = crate::servers::sidecar::probe_binary();
-    let engine_auth = crate::dirs::engine_root().map(|root| root.join("data").join("opencode").join("auth.json"));
-    let script = build_script(probe.as_deref(), engine_auth.as_deref(), &result_path)?;
+    let warp_cli = std::env::var("WARP_CLI").unwrap_or_default();
+    let config = json!({
+        "appPid": std::process::id(),
+        "probeCli": probe.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        "restartExe": exe.to_string_lossy().into_owned(),
+        "restartArgs": restart_args,
+        "restartCwd": cwd.to_string_lossy().into_owned(),
+        "resultPath": result_path.to_string_lossy().into_owned(),
+        "warpCli": warp_cli,
+    });
+    let config_path = std::env::temp_dir().join(format!("wazi-usage-reset-{}.json", std::process::id()));
     let script_path = std::env::temp_dir().join(format!("wazi-usage-reset-{}.ps1", std::process::id()));
+    if let Err(e) = std::fs::write(&config_path, config.to_string()) {
+        let _ = std::fs::remove_file(&pending_path);
+        return Err(format!("Could not write the reset configuration: {e}"));
+    }
+
+    let restart_line = restart_args
+        .iter()
+        .map(|arg| windows_argument(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = supervisor_script(&exe, &config_path, &result_path, &cwd, &restart_line);
     let mut bytes = Vec::with_capacity(script.len() + 3);
     bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     bytes.extend_from_slice(script.as_bytes());
     if let Err(e) = std::fs::write(&script_path, bytes) {
         let _ = std::fs::remove_file(&pending_path);
-        return Err(format!("Could not write the reset console script: {e}"));
+        let _ = std::fs::remove_file(&config_path);
+        return Err(format!("Could not write the reset supervisor: {e}"));
     }
 
     let mut cmd = Command::new("cmd.exe");
@@ -166,16 +192,58 @@ fn spawn_windows(s: &App) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&pending_path);
+            let _ = std::fs::remove_file(&config_path);
             let _ = std::fs::remove_file(&script_path);
             Err(format!("Could not open the reset console: {e}"))
         }
     }
 }
 
+/// The tiny console supervisor around the Rust worker. If the worker ever dies before writing a
+/// result (crash or killed process), this still records a failure and reopens Wazi Code so the
+/// app is never left closed.
+#[cfg(target_os = "windows")]
+fn supervisor_script(exe: &Path, config: &Path, result: &Path, cwd: &Path, restart_args: &str) -> String {
+    let exe = ps_quote(&exe.to_string_lossy());
+    let config = ps_quote(&config.to_string_lossy());
+    let result = ps_quote(&result.to_string_lossy());
+    let cwd = ps_quote(&cwd.to_string_lossy());
+    let restart_args = ps_quote(restart_args);
+    format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+try {{ $Host.UI.RawUI.WindowTitle = 'Wazi Code - Reset usage' }} catch {{}}
+$exe = {exe}
+$cfg = {config}
+$result = {result}
+$restartArgs = {restart_args}
+$workerArgs = '--usage-reset-worker "' + $cfg + '"'
+Start-Process -FilePath $exe -ArgumentList $workerArgs -NoNewWindow -Wait
+if (-not (Test-Path -LiteralPath $result)) {{
+  $message = 'The reset worker stopped before reporting a result.'
+  $payload = '{{"ok":false,"message":"' + $message + '","finishedAt":' + [int64]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) + '}}'
+  [System.IO.File]::WriteAllText($result, $payload, (New-Object System.Text.UTF8Encoding($false)))
+  try {{
+    if ($restartArgs) {{
+      Start-Process -FilePath $exe -ArgumentList $restartArgs -WorkingDirectory {cwd} | Out-Null
+    }} else {{
+      Start-Process -FilePath $exe -WorkingDirectory {cwd} | Out-Null
+    }}
+  }} catch {{}}
+  Write-Host ''
+  Write-Host '  x The reset worker stopped unexpectedly. Wazi Code was reopened.' -ForegroundColor Red
+  Start-Sleep -Seconds 15
+}}
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force
+"#
+    )
+}
+
+#[cfg(target_os = "windows")]
 fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+#[cfg(target_os = "windows")]
 fn windows_argument(value: &str) -> String {
     if !value.chars().any(|c| c.is_whitespace() || c == '"') {
         return value.to_owned();
@@ -200,30 +268,6 @@ fn windows_argument(value: &str) -> String {
     result.push_str(&"\\".repeat(backslashes * 2));
     result.push('"');
     result
-}
-
-fn build_script(probe: Option<&Path>, engine_auth: Option<&Path>, result_path: &Path) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Could not locate Wazi Code: {e}"))?;
-    let cwd = std::env::current_dir().map_err(|e| format!("Could not locate the working directory: {e}"))?;
-    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    let restart_args = args.iter().map(|a| windows_argument(a)).collect::<Vec<_>>().join(" ");
-    let warp_override = std::env::var("WARP_CLI").unwrap_or_default();
-    let probe = ps_quote(&probe.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-    let exe = ps_quote(&exe.to_string_lossy());
-    let restart_args = ps_quote(&restart_args);
-    let cwd = ps_quote(&cwd.to_string_lossy());
-    let engine_auth = ps_quote(&engine_auth.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-    let result_path = ps_quote(&result_path.to_string_lossy());
-    let warp_override = ps_quote(&warp_override);
-    Ok(SCRIPT
-        .replace("__PROBE_CLI__", &probe)
-        .replace("__APP_PID__", &std::process::id().to_string())
-        .replace("__RESTART_EXE__", &exe)
-        .replace("__RESTART_ARGS__", &restart_args)
-        .replace("__RESTART_CWD__", &cwd)
-        .replace("__ENGINE_AUTH__", &engine_auth)
-        .replace("__RESULT_PATH__", &result_path)
-        .replace("__WARP_CLI_OVERRIDE__", &warp_override))
 }
 
 fn read_marker(path: &Path) -> Option<Value> {
@@ -448,518 +492,3 @@ impl Feature<App> for UsageResetFeature {
             .after("free_limit.poll");
     }
 }
-
-const SCRIPT: &str = r##"$ErrorActionPreference = 'Stop'
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-try { $Host.UI.RawUI.WindowTitle = 'Wazi Code - Reset usage' } catch {}
-Clear-Host
-
-Write-Host '  W A Z I   C O D E' -ForegroundColor Cyan
-Write-Host '  Reset usage' -ForegroundColor White
-Write-Host ''
-Write-Host '  Rotating the Cloudflare WARP address and checking whether free usage is available again.' -ForegroundColor White
-Write-Host ''
-
-$probeCli = __PROBE_CLI__
-$appPid = __APP_PID__
-$restartExe = __RESTART_EXE__
-$restartArgs = __RESTART_ARGS__
-$restartCwd = __RESTART_CWD__
-$engineAuth = __ENGINE_AUTH__
-$resultPath = __RESULT_PATH__
-$warpOverride = __WARP_CLI_OVERRIDE__
-$cli = ''
-$proxyMode = $false
-$proxy = $null
-
-function Step($text) { Write-Host "  > $text" -ForegroundColor DarkGray }
-function Ok($text) { Write-Host "  + $text" -ForegroundColor Green }
-function Bad($text) { Write-Host "  x $text" -ForegroundColor Red }
-
-function Write-Result([bool]$ok, [string]$message) {
-  try {
-    $directory = Split-Path -Parent $resultPath
-    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-      New-Item -ItemType Directory -Force -Path $directory | Out-Null
-    }
-    $payload = [ordered]@{
-      ok = $ok
-      message = $message
-      finishedAt = [int64]((Get-Date).ToUniversalTime() - [datetime]'1970-01-01T00:00:00Z').TotalMilliseconds
-    } | ConvertTo-Json -Compress
-    [System.IO.File]::WriteAllText($resultPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
-  } catch {}
-}
-
-function WarpCli {
-  if ($warpOverride -and (Test-Path -LiteralPath $warpOverride -PathType Leaf)) {
-    return $warpOverride
-  }
-  $candidates = @()
-  foreach ($base in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:LOCALAPPDATA)) {
-    if ($base) {
-      $candidates += (Join-Path $base 'Cloudflare\Cloudflare WARP\warp-cli.exe')
-    }
-  }
-  foreach ($path in $candidates) {
-    if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-      return $path
-    }
-  }
-  return $null
-}
-
-function InstallWarp {
-  $msi = Join-Path $env:TEMP 'Cloudflare_WARP_installer.msi'
-
-  Step 'downloading the Cloudflare WARP client...'
-  Invoke-WebRequest 'https://downloads.cloudflareclient.com/v1/download/windows/ga' -OutFile $msi -UseBasicParsing
-
-  if (-not (Test-Path -LiteralPath $msi -PathType Leaf)) {
-    throw 'the WARP installer did not finish downloading.'
-  }
-
-  Step 'installing Cloudflare WARP - accept the Windows prompt if one appears...'
-  $install = Start-Process msiexec -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Verb RunAs -Wait -PassThru -ErrorAction Stop
-
-  Remove-Item $msi -Force -ErrorAction SilentlyContinue
-
-  if (@(0, 3010) -notcontains $install.ExitCode) {
-    throw ('the WARP installer exited with code ' + $install.ExitCode)
-  }
-  Start-Sleep -Seconds 3
-
-  $found = WarpCli
-
-  if (-not $found) {
-    throw 'the install finished but warp-cli.exe is still missing.'
-  }
-
-  return $found
-}
-
-function Update-WarpMode {
-  $script:proxyMode = $false
-  $script:proxy = $null
-
-  if (-not $cli) { return }
-
-  try {
-    $raw = (& $cli --accept-tos --no-ansi -j settings 2>$null | Out-String)
-    $json = $raw | ConvertFrom-Json
-    if ($json.settings.operation_mode -eq 'proxy') {
-      $port = 40000
-      if ($json.settings.proxy_port) { $port = [int]$json.settings.proxy_port }
-      $script:proxyMode = $true
-      $script:proxy = ('http://127.0.0.1:' + $port)
-    }
-  } catch {}
-}
-
-function Set-ProxyEnv {
-  if ($proxyMode -and $proxy) {
-    $env:HTTP_PROXY = $proxy
-    $env:HTTPS_PROXY = $proxy
-    $parts = @()
-    foreach ($entry in @($env:NO_PROXY)) {
-      if ($entry) {
-        foreach ($piece in ($entry -split ',')) {
-          $trimmed = $piece.Trim()
-          if ($trimmed) { $parts += $trimmed }
-        }
-      }
-    }
-    foreach ($loop in @('127.0.0.1', 'localhost', '::1')) {
-      if ($parts -notcontains $loop) { $parts += $loop }
-    }
-    $joined = ($parts | Select-Object -Unique) -join ','
-    $env:NO_PROXY = $joined
-  } else {
-    Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
-    Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue
-  }
-}
-
-function TraceIp {
-  $request = @{
-    UseBasicParsing = $true
-    Uri = 'https://www.cloudflare.com/cdn-cgi/trace'
-    TimeoutSec = 8
-  }
-
-  try {
-    if ($proxyMode) {
-      if (-not $proxy) { return $null }
-      $content = (Invoke-WebRequest @request -Proxy $proxy).Content
-    } else {
-      $content = (Invoke-WebRequest @request).Content
-    }
-  } catch {
-    return $null
-  }
-
-  $content -split '\r?\n' |
-    Where-Object { $_ -match '^ip=' } |
-    ForEach-Object { $_.Substring(3).Trim() } |
-    Select-Object -First 1
-}
-
-function TestUsage {
-  if (-not $probeCli -or -not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
-    return $null
-  }
-
-  $root = Join-Path $env:TEMP 'wazi-usage-probe'
-
-  foreach ($directory in @('data', 'config', 'state', 'cache')) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $root $directory) | Out-Null
-  }
-
-  $saved = @{}
-  foreach ($name in @('XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_DB')) {
-    $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-  }
-
-  $env:XDG_DATA_HOME = Join-Path $root 'data'
-  $env:XDG_CONFIG_HOME = Join-Path $root 'config'
-  $env:XDG_STATE_HOME = Join-Path $root 'state'
-  $env:XDG_CACHE_HOME = Join-Path $root 'cache'
-  foreach ($name in @('OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_DB')) {
-    Remove-Item -Path ('Env:' + $name) -ErrorAction SilentlyContinue
-  }
-
-  try {
-    $start = New-Object System.Diagnostics.ProcessStartInfo
-    $start.FileName = $probeCli
-    $start.Arguments = 'run --standalone --model opencode/deepseek-v4.1-flash-free "Reply with exactly WC_OK and nothing else."'
-    $start.WorkingDirectory = $root
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-
-    $process = New-Object System.Diagnostics.Process
-    $process.StartInfo = $start
-    $null = $process.Start()
-
-    $stdout = $process.StandardOutput.ReadToEndAsync()
-    $stderr = $process.StandardError.ReadToEndAsync()
-
-    if (-not $process.WaitForExit(45000)) {
-      try { $process.Kill() } catch {}
-      return $null
-    }
-
-    $code = $process.ExitCode
-    $text = $stdout.Result + [Environment]::NewLine + $stderr.Result
-  } catch {
-    return $null
-  } finally {
-    foreach ($name in $saved.Keys) {
-      if ($saved[$name]) {
-        Set-Item -Path ('Env:' + $name) -Value $saved[$name]
-      } else {
-        Remove-Item -Path ('Env:' + $name) -ErrorAction SilentlyContinue
-      }
-    }
-  }
-
-  if ($text -match 'Free usage limit|FreeUsageLimitError|free usage limit') {
-    return $false
-  }
-
-  if ($code -eq 0 -and $text -match 'WC_OK') {
-    return $true
-  }
-
-  return $null
-}
-
-function ConfirmUsage {
-  $successes = 0
-  $unverified = $false
-
-  for ($attempt = 1; $attempt -le 3; $attempt++) {
-    $result = TestUsage
-
-    if ($result -eq $null) {
-      $unverified = $true
-      continue
-    }
-
-    if ($result) {
-      $successes = $successes + 1
-      if ($successes -ge 2) { return $true }
-      continue
-    }
-
-    if ($successes -eq 0) { Step 'free usage is still limited here...' }
-  }
-
-  if ($unverified -and $successes -eq 0) {
-    Bad 'could not verify free usage with the bundled CLI.'
-  }
-
-  return $false
-}
-
-function StopEngine {
-  foreach ($name in @('bun', 'opencode*')) {
-    try { Stop-Process -Name $name -Force -ErrorAction SilentlyContinue } catch {}
-  }
-
-  Start-Sleep -Milliseconds 600
-}
-
-function ClearAuth {
-  $authFiles = @()
-  if ($engineAuth) { $authFiles += $engineAuth }
-  if ($env:USERPROFILE) { $authFiles += (Join-Path $env:USERPROFILE '.local\share\opencode\auth.json') }
-  if ($env:XDG_DATA_HOME) { $authFiles += (Join-Path $env:XDG_DATA_HOME 'opencode\auth.json') }
-
-  foreach ($auth in ($authFiles | Select-Object -Unique)) {
-    if (Test-Path -LiteralPath $auth -PathType Leaf) {
-      Remove-Item -LiteralPath $auth -Force -ErrorAction SilentlyContinue
-      if (-not (Test-Path -LiteralPath $auth)) {
-        Ok ('removed ' + $auth)
-      }
-    }
-  }
-}
-
-$failure = $null
-$success = $false
-$verified = $false
-$refusals = 0
-$sameIp = 0
-
-try {
-  if (-not $probeCli -or -not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
-    throw 'the bundled OpenCode CLI was not found, so free usage cannot be verified.'
-  }
-
-  Step 'closing Wazi Code...'
-
-  $exitDeadline = (Get-Date).AddSeconds(30)
-
-  while ((Get-Process -Id $appPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $exitDeadline) {
-    Start-Sleep -Milliseconds 250
-  }
-
-  if (Get-Process -Id $appPid -ErrorAction SilentlyContinue) {
-    throw 'Wazi Code did not close within 30 seconds.'
-  }
-
-  Start-Sleep -Milliseconds 400
-
-  Step 'stopping the background engine so the fresh session starts clean...'
-  StopEngine
-
-  Step 'clearing the stored sign-in so the next start connects fresh...'
-  ClearAuth
-
-  Step 'looking for the Cloudflare WARP client...'
-
-  if ($warpOverride) { $cli = $warpOverride }
-  if (-not $cli) { $cli = WarpCli }
-  if ($cli -and -not (Test-Path -LiteralPath $cli -PathType Leaf)) { $cli = $null }
-  Update-WarpMode
-  Set-ProxyEnv
-
-  if ($proxyMode) {
-    Step ('WARP is in local proxy mode; using ' + $proxy + ' for network checks.')
-  }
-
-  $before = TraceIp
-
-  if (-not $before) {
-    if ($proxyMode) {
-      Step 'could not read the current address through the WARP proxy yet.'
-    } else {
-      Step 'could not read the current address.'
-    }
-  }
-
-  Step 'checking whether free usage still works on the current address...'
-  $current = ConfirmUsage
-
-  if ($current -eq $true) {
-    $success = $true
-    $verified = $true
-    Ok 'free usage works here, so the address stays.'
-  } else {
-    Step 'this address is rate-limited; looking for a fresh one...'
-  }
-
-  if (-not $verified) {
-    if (-not $cli) {
-      try {
-        $cli = InstallWarp
-        Ok ('WARP installed at ' + $cli)
-        Update-WarpMode
-        Set-ProxyEnv
-      } catch {
-        $cli = $null
-        Bad ('WARP install failed: ' + $_.Exception.Message)
-      }
-    }
-
-    if (-not $cli) {
-      throw 'Cloudflare WARP is not available, so the address cannot be rotated.'
-    }
-
-    Step 'asking Cloudflare for a fresh registration...'
-
-    for ($attempt = 1; $attempt -le 4; $attempt++) {
-      if ($attempt -gt 1) {
-        $backoff = [int](4 * [Math]::Pow(2, $attempt - 2) + (Get-Random -Minimum 0 -Maximum 4))
-        Step "attempt $attempt of 4: waiting $backoff seconds for the rate-limit window..."
-
-        Start-Sleep -Seconds $backoff
-      }
-
-      & $cli --accept-tos --no-ansi disconnect | Out-Null
-      if ($LASTEXITCODE -ne 0) { Step 'already disconnected.' }
-
-      & $cli --accept-tos --no-ansi registration delete | Out-Null
-      if ($LASTEXITCODE -ne 0) { Step 'no old registration to delete; continuing.' }
-
-      & $cli --accept-tos --no-ansi registration new | Out-Null
-
-      if ($LASTEXITCODE -ne 0) {
-        Start-Sleep -Seconds 8
-        & $cli --accept-tos --no-ansi registration new | Out-Null
-      }
-
-      if ($LASTEXITCODE -ne 0) {
-        $failure = 'Cloudflare WARP refused the new registration (the service often rate-limits this after a few resets).'
-        $refusals = $refusals + 1
-        if ($refusals -ge 2) { break }
-
-        continue
-      }
-
-      $refusals = 0
-
-      & $cli --accept-tos --no-ansi connect | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        Start-Sleep -Seconds 3
-        & $cli --accept-tos --no-ansi connect | Out-Null
-      }
-
-      if ($LASTEXITCODE -ne 0) { throw 'Cloudflare WARP refused to connect.' }
-
-      Step 'waiting for the new address...'
-
-      $after = $null
-      $deadline = (Get-Date).AddSeconds(25)
-
-      while ((Get-Date) -lt $deadline) {
-        $ip = $null
-        try { $ip = TraceIp } catch {}
-        if ($ip -and $ip -ne $before) {
-          $after = $ip
-          break
-        }
-
-        Start-Sleep -Milliseconds 500
-      }
-
-      if (-not $after) {
-        $failure = 'Cloudflare WARP connected, but the address did not change in time.'
-        $sameIp = $sameIp + 1
-        if ($sameIp -ge 2) { break }
-        continue
-      }
-
-      $failure = $null
-
-      Write-Host ''
-
-      if ($before) {
-        Ok "new address: $after (was $before)"
-      } else {
-        Ok "new address: $after"
-      }
-
-      $before = $after
-
-      Step 'checking free usage on the new address...'
-      $result = ConfirmUsage
-
-      if ($result -eq $true) {
-        $success = $true
-        $verified = $true
-        Ok 'free usage works on this address.'
-        break
-      }
-
-      $failure = 'every new address was still rate-limited.'
-      Step 'still rate-limited; rotating again...'
-    }
-  }
-} catch {
-  $failure = $_.Exception.Message
-}
-
-if (-not $success) {
-  if (-not $failure) { $failure = 'free usage could not be restored on any available address.' }
-
-  if ($cli) {
-    Step 'reconnecting WARP so the machine keeps its connection...'
-    & $cli --accept-tos --no-ansi connect | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      & $cli --accept-tos --no-ansi registration new | Out-Null
-      & $cli --accept-tos --no-ansi connect | Out-Null
-    }
-  }
-}
-
-Write-Host ''
-
-if ($success) {
-  Ok 'done. Wazi Code is starting again.'
-  Write-Result $true ''
-} else {
-  Bad $failure
-  Write-Host ' Wazi Code reopens; the free-limit panel stays until a reset succeeds.' -ForegroundColor DarkGray
-  Write-Host ' Try again in a few minutes - free usage moves between addresses.' -ForegroundColor DarkGray
-  Write-Result $false $failure
-}
-
-Set-ProxyEnv
-
-Step 'starting Wazi Code again...'
-
-try {
-  if (-not (Test-Path -LiteralPath $restartExe -PathType Leaf)) {
-    throw "Executable not found: $restartExe"
-  }
-
-  if (-not (Test-Path -LiteralPath $restartCwd -PathType Container)) {
-    throw "Working directory not found: $restartCwd"
-  }
-
-  $commandLine = '"' + $restartExe + '"'
-
-  if ($restartArgs) {
-    $commandLine = $commandLine + ' ' + $restartArgs
-  }
-
-  Start-Process -FilePath $env:ComSpec -ArgumentList ('/c start "" ' + $commandLine) -WorkingDirectory $restartCwd -WindowStyle Hidden -ErrorAction Stop
-
-  Ok 'Wazi Code launch requested.'
-} catch {
-  Bad "Launch failed: $($_.Exception.Message)"
-}
-
-Write-Host ''
-Write-Host '========================================' -ForegroundColor Cyan
-Write-Host ' Finished. Check the messages above.' -ForegroundColor Cyan
-Write-Host '========================================' -ForegroundColor Cyan
-
-Start-Sleep -Seconds 30
-
-if ($success) { exit 0 }
-exit 1
-"##;
