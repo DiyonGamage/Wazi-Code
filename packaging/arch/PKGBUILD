@@ -24,15 +24,11 @@ url='https://github.com/DiyonGamage/Wazi-Code'
 license=('MIT')
 depends=(
   'glibc'
-  'gcc-libs'
   'fontconfig'
   'libxkbcommon'
   'wayland'
   'libx11'
-  'libxcb'
   'dbus'
-  'openssl'
-  'systemd-libs'
   'hicolor-icon-theme'
   'desktop-file-utils'
 )

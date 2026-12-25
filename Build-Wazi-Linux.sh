@@ -11,7 +11,7 @@
 #
 # By default this builds `target/release-quick/opencode-desktop` and writes to
 # target/Wazi-Code-Linux:
-#   Wazi-Code-<version>-linux-<arch>.tar.zst   XDG usr/ tree (extract into ~/.local)
+#   Wazi-Code-<version>-linux-<arch>.tar.zst   bin/ + share/ (an XDG ~/.local prefix; extract there)
 #   Wazi-Code-<version>-linux-<arch>.deb       Debian/Ubuntu
 #   Wazi-Code-<version>-linux-<arch>.rpm       Fedora/openSUSE
 #   Wazi-Code-<version>-linux-<arch>.AppImage  portable single file (x86_64/aarch64 runtime)
@@ -48,7 +48,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -h | --help)
-      sed -n '2,16p' "$0"
+      sed -n '2,18p' "$0"
       exit 0
       ;;
     *) die "unknown argument '$1' (try --help)" ;;

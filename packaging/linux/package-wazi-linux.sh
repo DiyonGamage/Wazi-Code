@@ -157,8 +157,9 @@ install -Dm644 "$repo_root/wazi/skills/LICENSE" "$root/usr/$doc/Superpowers-LICE
 # Normalize directory modes under usr so a restrictive umask (e.g. 0077) cannot leak 0700 dirs.
 find "$root/usr" -type d -exec chmod 0755 {} +
 
-# 5. Deterministic portable tarball: an XDG-style usr/ prefix tree (extract into ~/.local, or use
-# the packages below). Entries are sorted and owned by 0:0 with a fixed timestamp.
+# 5. Deterministic portable tarball: bin/ and share/ at the archive root (an XDG ~/.local prefix,
+# or the contents of /usr when installed as a package). Entries are sorted, owned by 0:0 and carry
+# a fixed timestamp.
 command -v zstd >/dev/null 2>&1 || die "zstd is required to write $stem.tar.zst"
 LC_ALL=C tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
   -C "$root/usr" -cf - bin share | zstd -f -T0 -19 -q -o "$stem.tar.zst"
@@ -246,7 +247,7 @@ Maintainer: Diyon Gamage <DiyonGamage@users.noreply.github.com>
 Section: devel
 Priority: optional
 Installed-Size: $installed_size
-Depends: libc6, libgcc-s1, libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libxcb1, libdbus-1-3, libssl3, libudev1
+Depends: libc6, libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libdbus-1-3
 Recommends: xdg-utils
 Suggests: cloudflare-warp, tor, wireguard-tools, pkexec
 Description: Wazi Code desktop client
@@ -288,7 +289,7 @@ License: MIT
 URL: https://github.com/DiyonGamage/Wazi-Code
 BuildArch: $rpm_arch
 AutoReqProv: no
-Requires: glibc, libgcc, fontconfig, libxkbcommon, libwayland-client, libX11, libxcb, dbus-libs, openssl-libs, systemd-libs
+Requires: glibc, fontconfig, libxkbcommon, libwayland-client, libX11, dbus-libs
 Recommends: xdg-utils
 Suggests: cloudflare-warp, tor, wireguard-tools, polkit
 
