@@ -1,0 +1,47 @@
+name: Wazi Code Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Build Linux packages after checks pass
+        type: boolean
+        default: false
+  push:
+    branches:
+      - wip/0.8.0
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang cmake pkg-config nasm libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev rpm squashfs-tools zstd binutils
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wazi-linux-check
+      - name: Configure Zig C/C++/linker for glibc 2.31
+        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
+      - name: Cargo check (Linux desktop)
+        run: cargo check --locked -p opencode-desktop
+      - name: Cargo test (Linux desktop library)
+        run: cargo test --locked -p opencode-desktop --lib
