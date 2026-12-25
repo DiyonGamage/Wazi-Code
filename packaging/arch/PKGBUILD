@@ -43,9 +43,8 @@ provides=('wazi-code')
 conflicts=('wazi-code-bin' 'wazi-code-git')
 options=('!strip' '!debug')
 source=("wazi-code-${pkgver}.tar.zst::${url}/releases/download/v${pkgver}/Wazi-Code-${pkgver}-linux-x64.tar.zst")
-# Replaced with the published tarball's SHA-256 in a follow-up commit; SHA256SUMS on the release
-# lists the same digest. `SKIP` lets local builds proceed before that update.
-sha256sums=('SKIP')
+# SHA-256 of Wazi-Code-0.9.0-linux-x64.tar.zst, matching SHA256SUMS on the v0.9.0 release.
+sha256sums=('effb862eadaecaad6d15ae31253f8d5d260b220431aa2ca75705e7afce8d12f6')
 
 package() {
   # The release tarball holds `bin/` and `share/` at its root (an XDG prefix for ~/.local, or the
