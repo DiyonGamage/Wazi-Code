@@ -243,6 +243,12 @@ mod wazi;
 mod usage_reset;
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
 mod usage_reset_worker;
+#[cfg(not(target_arch = "wasm32"))]
+mod usage_probe;
+#[cfg(not(target_arch = "wasm32"))]
+mod rotation_guard;
+#[cfg(not(target_arch = "wasm32"))]
+mod wazi_version;
 mod wazi_router;
 mod exports;
 mod kernel;

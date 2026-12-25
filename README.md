@@ -1,13 +1,28 @@
-# Wazi Code 0.7.1 • Windows x64 preview
+# Wazi Code 0.7.2 • Windows x64 preview
 
 Created by **zyfex : Lfr studios**
 I build business automations and websites. [Visit Lfr studios](https://lfrstudio.pages.dev/)
 
 Independent MIT-licensed desktop fork of [OpenCode Rune](https://github.com/anomalyco/opencode-rune/tree/015fd9139798e77a7f8a1de9cf5e7d4be256acb8). The Rust desktop uses the OpenCode v2 service for tools, session history, file edits, permissions and authentication. See [the portable guide](wazi/START-HERE.txt) for first use.
 
-## Version 0.7.1
+## Version 0.7.2
 
 See LOCAL-BUILD.txt for the local build launcher and wazi/START-HERE.txt for first use. The draft header, starter shelf and session tabs live in apps/desktop/src/wazi.rs and apps/desktop/src/shell/view. Browser navigation guards are in plugins/browser/mcp.js.
+
+## What changed in 0.7.2
+
+This release fixes false-positive rotations, misleading quota messages, broken-WARP recovery and version confusion.
+
+- **Rotation only succeeds when free usage actually works.** Every in-app Rotate IP and automatic rotation now runs the same strict probe as Reset usage (two clean `WC_OK` replies out of three tries on a throwaway profile). Only a verified working address returns success; it then clears the saved free sign-in, drops the free-limit hold and arms automatic `continue` for automatic rotations. A rate-limited or unverified result keeps the hold and backs off instead of claiming a new address worked.
+- **Registration cooldown.** When Cloudflare refuses `warp-cli registration new`, Wazi pauses every rotation path for 45 minutes (persisted in `rotation-cooldown.json`): in-app Rotate IP, automatic rotation, Reset usage, the reset worker, and Tor circuit rotation. The dialog shows `Rotate IP · paused until HH:MM`; the cooldown clears early when a registration succeeds.
+- **Registration in place.** A fresh WARP registration replaces the existing one without deleting it first, so a Cloudflare refusal preserves the old registration instead of leaving WARP unregistered.
+- **WARP service status is not tunnel health.** WARP `Connected` is reported separately from `Tunnel: OK / DOWN`, and the tunnel is only OK when proxy mode is on, the port is listening, it is owned by WARP rather than another program, and a real trace through it reports `warp=on`. A missing listener, an HTTP 502 and a port-owner conflict each get their own message.
+- **Repair WARP.** The Egress dialog now shows a Repair WARP button when WARP is installed but unhealthy. It restarts the CloudflareWARP service elevated (`Restart-Service -Name 'CloudflareWARP' -Force`), re-applies proxy mode and port, reconnects and verifies a real WARP trace. Hotspot/ISP guidance is included when the tunnel still fails.
+- **Reset worker preflight.** Before asking Cloudflare for a new registration, Reset usage checks the existing route; if usage is unverified or the route is not the WARP proxy, it restores or repairs the tunnel first and never touches the registration while the tunnel stays broken.
+- **Honest quota messages.** The free-limit panel now explains that OpenCode Zen free usage is counted per network address (IP) per UTC day, shared across free models, refused before inference and reset at 00:00 UTC; shared WARP addresses are often already used up. The reset time includes a local countdown, and unchanged fallback wording is a real next-00:00-UTC reset instead of an hour.
+- **Check free usage now.** The panel adds a neutral button that clears the local hold and re-asks the provider with a toast explaining that OpenCode Zen still refuses before inference while the network is used up.
+- **Version clarity.** The version is `0.7.2` everywhere (window/build, docs, scripts). The Egress dialog footer shows the running version and warns when the running executable is not the default installed copy, so updating one copy while launching another is visible instead of silent. Check updates opens the GitHub releases page.
+- **Copy diagnostics.** A button copies redacted diagnostics: version, install mismatch, backend, proxy URL with credentials hidden, WARP service and tunnel health, port owner, cooldown and recent steps. No passwords or proxy credentials are included.
 
 ## What changed in 0.7.1
 

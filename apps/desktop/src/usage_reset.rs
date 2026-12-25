@@ -129,6 +129,67 @@ pub struct UsageReset {
     loaded: bool,
     /// When the automatic reset supervisor last evaluated the active hold.
     auto_checked_at: i64,
+    /// End of the shared IP-rotation cooldown (epoch ms), or 0 when rotation is allowed.
+    cooldown_until: i64,
+    cooldown_reason: String,
+    cooldown_checked_at: i64,
+}
+
+/// `(until_ms, reason)` of an active IP-rotation cooldown, refreshed by `poll`.
+pub(crate) fn cooldown(s: &App) -> (i64, String) {
+    let slot = s.kernel.slots.get(&USAGE_RESET);
+    (slot.cooldown_until, slot.cooldown_reason.clone())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wall_now_ms() -> i64 {
+    crate::rotation_guard::now_ms()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wall_now_ms() -> i64 {
+    0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cooldown_time_label(ms: i64) -> String {
+    crate::rotation_guard::time_label(ms)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cooldown_time_label(_ms: i64) -> String {
+    String::new()
+}
+
+/// Refreshes the shared cooldown at most once a second; returns whether the state changed.
+#[cfg(not(target_arch = "wasm32"))]
+fn refresh_cooldown(slot: &mut UsageReset) -> bool {
+    let now_ms = crate::rotation_guard::now_ms();
+    let before = slot.cooldown_until;
+    let expired = slot.cooldown_until > 0 && now_ms >= slot.cooldown_until;
+    if !expired
+        && slot.cooldown_checked_at > 0
+        && now_ms.abs_diff(slot.cooldown_checked_at) < 1_000
+    {
+        return false;
+    }
+    slot.cooldown_checked_at = now_ms;
+    match crate::rotation_guard::active(now_ms) {
+        Some(cd) => {
+            slot.cooldown_until = cd.until;
+            slot.cooldown_reason = cd.reason;
+        }
+        None => {
+            slot.cooldown_until = 0;
+            slot.cooldown_reason.clear();
+        }
+    }
+    slot.cooldown_until != before
+}
+
+#[cfg(target_arch = "wasm32")]
+fn refresh_cooldown(_slot: &mut UsageReset) -> bool {
+    false
 }
 
 /// A calm pulse for the Reset usage button's accent glow: the first pose is the resting pose
@@ -142,6 +203,21 @@ static RESET_GLOW: &[ShadowBeat] = &[
 /// The glowing Reset usage control shown beside Connect while the free-limit panel replaces
 /// the composer. With Reduce Motion the accent glow stays still.
 pub(crate) fn button(s: &App, p: &Pal) -> El {
+    let until = s.kernel.slots.get(&USAGE_RESET).cooldown_until;
+    if until > 0 {
+        let label = format!("Reset usage · wait until {}", cooldown_time_label(until));
+        return row()
+            .key("session-free-limit-reset")
+            .role("button")
+            .label(label.clone())
+            .h(28.0)
+            .px(11.0)
+            .center()
+            .radius(6.0)
+            .fill(p.layer1)
+            .disabled(true)
+            .child(text(label).font(UI_MED).color(p.faint));
+    }
     let mut el = row()
         .key("session-free-limit-reset")
         .role("button")
@@ -178,6 +254,13 @@ pub(crate) fn start(s: &mut App, tx: &mut Tx) {
 }
 
 fn start_inner(s: &mut App, tx: &mut Tx) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now = crate::rotation_guard::now_ms();
+        if let Some(cd) = crate::rotation_guard::active(now) {
+            return Err(crate::rotation_guard::wait_message(&cd, now));
+        }
+    }
     let data = crate::dirs::data();
     let prev = data.as_ref().map(|d| read_auto(&d.join(AUTO_FILE)));
     if let Some(data) = &data {
@@ -483,6 +566,23 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let Some(data) = crate::dirs::data() else { return false };
+    let (cooldown_until, cooldown_changed) = {
+        let slot = s.kernel.slots.get_mut(&USAGE_RESET);
+        let changed = refresh_cooldown(slot);
+        (slot.cooldown_until, changed)
+    };
+    if cooldown_until > wall_now_ms() {
+        let wait = (cooldown_until - wall_now_ms()).clamp(250, 30_000) as u64;
+        tx.wake_after(Duration::from_millis(wait));
+    }
+    if cooldown_changed {
+        tx.wake_after(Duration::from_millis(200));
+    }
+    let result_changed = poll_markers(s, tx, &data);
+    result_changed || cooldown_changed
+}
+
+fn poll_markers(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
     let pending_path = data.join(PENDING_FILE);
     let result_path = data.join(RESULT_FILE);
     let continue_path = data.join(CONTINUE_FILE);
@@ -530,7 +630,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             }
         } else {
             let detail = if message.is_empty() {
-                "Free usage could not be restored. Try again in a few minutes.".to_owned()
+                "Free usage could not be restored. Open the Egress router dialog for details, or check the reset console window.".to_owned()
             } else {
                 message
             };
@@ -664,6 +764,15 @@ fn auto_poll(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
     }
     if !auto_backend_ok() {
         return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now_ms = crate::rotation_guard::now_ms();
+        if let Some(cd) = crate::rotation_guard::active(now_ms) {
+            let wait = (cd.until - now_ms).clamp(250, 30_000) as u64;
+            tx.wake_after(Duration::from_millis(wait));
+            return false;
+        }
     }
     let path = data.join(AUTO_FILE);
     let key = hold_key(Some(hold));

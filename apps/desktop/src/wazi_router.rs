@@ -323,13 +323,15 @@ pub(crate) fn stop_bridges() {
 }
 
 /// Shared WARP / route / identity helpers used by the Windows Reset usage worker and the UI.
-#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use worker::{
-    Route, WarpMode, configure_proxy_retry, connect_warp, current_route, ensure_proxy, fresh_registration,
-    install_warp, probe_route, purge_free_identity, resolve_cli, restore_trusted_warp, unblock_trusted_warp,
-    verify_route, wait_new_address, wait_new_address_any, warp_connected, warp_managed, warp_mode,
-    wireguard_ready,
+    Route, Trace, Verdict, WARP_TUNNEL_GUIDANCE, WarpMode, configure_proxy_retry, connect_warp,
+    current_route, ensure_proxy, fresh_registration, probe_route, purge_free_identity, repair_warp_route,
+    resolve_cli, restore_trusted_warp, restore_warp_route, unblock_trusted_warp, verify_route,
+    wait_new_address, wait_new_address_any, warp_connected, warp_managed, warp_mode, wireguard_ready,
 };
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+pub(crate) use worker::install_warp;
 
 #[cfg(not(target_arch = "wasm32"))]
 /// `NO_PROXY`/`no_proxy` entries that keep loopback direct while dropping any `*` wildcard, which
@@ -466,6 +468,14 @@ struct Report {
     port: u16,
     connected: bool,
     managed: bool,
+    /// WARP only: the local proxy port is accepting TCP connections.
+    listening: bool,
+    /// WARP only: proxy mode + connected + listening + a real trace through the proxy says warp=on.
+    tunnel_ok: bool,
+    /// WARP only: short tunnel health line (`OK` or `DOWN · reason`).
+    tunnel: String,
+    /// WARP only: the process listening on the proxy port, when it can be identified.
+    port_owner: String,
     ip: String,
     warp: String,
     /// Why the route check failed or what it saw, shown under the status in the Egress dialog.
@@ -498,6 +508,7 @@ enum Job {
     Status,
     Rotate { auto: bool },
     Install,
+    Repair,
     Enable,
     Deactivate { restore_trusted: u8, wireguard: Option<String> },
 }

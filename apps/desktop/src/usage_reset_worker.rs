@@ -8,11 +8,11 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -23,12 +23,11 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
+use crate::rotation_guard;
+use crate::usage_probe::{self, Usage};
 use crate::wazi_router::{self, Route, WarpMode};
 
 const WORKER_FLAG: &str = "--usage-reset-worker";
-const PROBE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
-const PROBE_PROMPT: &str = "Reply with exactly WC_OK and nothing else.";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 const APP_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const HOLD_CONSOLE: Duration = Duration::from_secs(20);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -290,7 +289,9 @@ fn run(con: &mut Console, config_path: &Path) -> i32 {
     } else {
         con.bad(&message);
         con.info("  Wazi Code reopens; the free-limit panel stays until a reset succeeds.");
-        con.info("  Try again in a few minutes - free usage moves between addresses.");
+        con.info("  OpenCode Zen counts free usage per network address (IP) per UTC day; it resets at 00:00 UTC.");
+        con.info("  Shared Cloudflare WARP addresses are often already used up; another rotation may not help today.");
+        con.info("  Wait for 00:00 UTC, switch to another network (for example a phone hotspot), or connect a paid provider.");
     }
     write_result(&cfg.result_path, ok, &message);
     if ok {
@@ -423,7 +424,7 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     if let Route::Proxy(port) = &current_route {
         con.step(format!("WARP is in local proxy mode; using 127.0.0.1:{port} for network checks."));
     }
-    let mut last_known_ip = match wazi_router::probe_route(
+    let last_known_ip = match wazi_router::probe_route(
         current_route.clone(),
         Instant::now() + Duration::from_secs(8),
         Duration::from_secs(3),
@@ -457,7 +458,18 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     if current_usage == Usage::Limited {
         con.step("this address is rate-limited; looking for a fresh one...");
     } else {
-        con.step("could not verify free usage on this address; looking for a fresh one...");
+        con.step("free usage could not be verified on this address (the route or the bundled CLI did not answer clearly).");
+    }
+
+    let now = rotation_guard::now_ms();
+    if let Some(cd) = rotation_guard::active(now) {
+        let message = rotation_guard::wait_message(&cd, now);
+        con.bad(&message);
+        return ResetOutcome {
+            result: Err(message),
+            proxy_port: active_proxy_port(cli.as_deref()),
+            trusted_changed: 0,
+        };
     }
 
     let cli = match cli {
@@ -499,19 +511,63 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     }
 
     let egress_port = wazi_router::egress_port();
-    con.step("preparing Cloudflare WARP for a fresh registration...");
-    let route = match establish_rotation_route(con, &cli, egress_port) {
-        Ok(route) => route,
-        Err(err) => {
-            let proxy_port = restore_warp(con, Some(&cli), egress_port);
-            wazi_router::restore_trusted_warp(&cli, trusted);
-            return ResetOutcome {
-                result: Err(err),
-                proxy_port,
-                trusted_changed: 0,
-            };
+
+    // Preflight: a WARP "Connected" status can hide a dead local proxy (HTTP 502) or a missing
+    // listener. Before asking Cloudflare for a new registration, make sure the tunnel itself is
+    // healthy; repair it once if not, and never touch the registration while it stays broken.
+    let needs_preflight = current_usage == Usage::Unverified || !matches!(current_route, Route::Proxy(_));
+    let mut route = current_route.clone();
+    let mut check_after_route = true;
+    if needs_preflight {
+        con.step("checking that the Cloudflare WARP tunnel is healthy before rotating...");
+        let repaired = wazi_router::restore_warp_route(&cli, egress_port).or_else(|first| {
+            con.step(format!("the WARP proxy did not answer ({first}); restarting the CloudflareWARP service..."));
+            wazi_router::repair_warp_route(&cli, egress_port)
+        });
+        match repaired {
+            Ok(port) => {
+                con.ok(format!("Cloudflare WARP tunnel is healthy on 127.0.0.1:{port}."));
+                route = Route::Proxy(port);
+                check_after_route = false;
+                con.step("checking free usage on the WARP address...");
+                if confirm_usage(con, probe, route.clone()) == Usage::Works {
+                    con.ok("free usage works on this address.");
+                    purge_identity(con);
+                    return ResetOutcome {
+                        result: Ok(()),
+                        proxy_port: active_proxy_port(Some(&cli)),
+                        trusted_changed: trusted,
+                    };
+                }
+                con.step("this WARP address is used up too; looking for a fresh one...");
+            }
+            Err(err) => {
+                wazi_router::restore_trusted_warp(&cli, trusted);
+                return ResetOutcome {
+                    result: Err(format!(
+                        "Cloudflare WARP's tunnel is not healthy, so no new registration was requested: {err} {}",
+                        wazi_router::WARP_TUNNEL_GUIDANCE
+                    )),
+                    proxy_port: None,
+                    trusted_changed: 0,
+                };
+            }
         }
-    };
+    } else {
+        con.step("preparing Cloudflare WARP for a fresh registration...");
+        match establish_rotation_route(con, &cli, egress_port) {
+            Ok(found) => route = found,
+            Err(err) => {
+                let proxy_port = restore_warp(con, Some(&cli), egress_port);
+                wazi_router::restore_trusted_warp(&cli, trusted);
+                return ResetOutcome {
+                    result: Err(format!("{err} {}", wazi_router::WARP_TUNNEL_GUIDANCE)),
+                    proxy_port,
+                    trusted_changed: 0,
+                };
+            }
+        }
+    }
     if let Route::Proxy(port) = &route {
         con.step(format!("checking the current address through 127.0.0.1:{port}..."));
     }
@@ -523,7 +579,7 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
 
     // Connecting an existing registration in proxy mode can land on a different WARP address
     // than the one just checked directly. Give that address one check before rotating it away.
-    if !before_ip.is_empty() && before_ip != last_known_ip {
+    if check_after_route && !before_ip.is_empty() && before_ip != last_known_ip {
         con.step("checking free usage on the connected WARP address...");
         if confirm_usage(con, probe, route.clone()) == Usage::Works {
             con.ok("free usage works on this address.");
@@ -536,30 +592,23 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         }
         con.step("this WARP address is used up too; looking for a fresh one...");
     }
-    last_known_ip = before_ip;
-    let mut before = last_known_ip;
+    let mut before = before_ip;
 
-    let mut refusals = 0u32;
-    let mut same_ip = 0u32;
-    let mut unverified = 0u32;
-    let mut failure = "every new address was still rate-limited.".to_owned();
+    let mut failure = "every new address was still rate-limited for free usage.".to_owned();
+    let mut extra = String::new();
     for attempt in 1..=3u32 {
         if attempt > 1 {
             let backoff = (4u64 << (attempt - 2)) + u64::from((attempt * 7) % 3);
-            con.step(format!("attempt {attempt} of 3: waiting {backoff} seconds for the rate-limit window..."));
+            con.step(format!("attempt {attempt} of 3: waiting {backoff} seconds before asking Cloudflare again..."));
             sleep_ms(backoff * 1000);
         }
         con.step(format!("attempt {attempt} of 3: asking Cloudflare for a fresh registration..."));
         if let Err(err) = wazi_router::fresh_registration(&cli) {
             failure = err;
-            refusals += 1;
-            con.step("Cloudflare refused a new registration.");
-            if refusals >= 2 {
-                break;
-            }
-            continue;
+            extra = String::new();
+            con.step("Cloudflare refused a new registration; rotation is paused.");
+            break;
         }
-        refusals = 0;
         let prepared = match &route {
             Route::Proxy(port) => wazi_router::configure_proxy_retry(&cli, *port)
                 .and_then(|()| wazi_router::connect_warp(&cli)),
@@ -575,12 +624,9 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         let trace = match wazi_router::wait_new_address(route.clone(), &before, Duration::from_secs(30)) {
             Ok(trace) => trace,
             Err(reason) => {
-                same_ip += 1;
-                failure = format!("Cloudflare WARP connected, but the new address could not be confirmed: {reason}.");
+                failure = format!("Cloudflare WARP connected, but the new address could not be confirmed: {reason}");
+                extra = wazi_router::WARP_TUNNEL_GUIDANCE.to_owned();
                 con.step("the address did not change.");
-                if same_ip >= 2 {
-                    break;
-                }
                 continue;
             }
         };
@@ -604,15 +650,13 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
                 };
             }
             Usage::Limited => {
-                failure = "every new address was still rate-limited.".to_owned();
+                failure = "every new address was still rate-limited for free usage.".to_owned();
+                extra = usage_probe::QUOTA_GUIDANCE.to_owned();
                 con.step("still rate-limited; rotating again...");
             }
             Usage::Unverified => {
-                unverified += 1;
-                failure = "could not verify free usage with the bundled CLI.".to_owned();
-                if unverified >= 2 {
-                    break;
-                }
+                failure = "could not verify free usage on the new address with the bundled CLI.".to_owned();
+                extra = wazi_router::WARP_TUNNEL_GUIDANCE.to_owned();
                 con.step("the usage check did not return a clear answer; rotating again...");
             }
         }
@@ -621,8 +665,13 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     con.step("reconnecting Cloudflare WARP so the machine keeps its connection...");
     let proxy_port = restore_warp(con, Some(&cli), egress_port);
     wazi_router::restore_trusted_warp(&cli, trusted);
+    let summary = if extra.is_empty() {
+        failure
+    } else {
+        format!("{failure} {extra}")
+    };
     ResetOutcome {
-        result: Err(failure),
+        result: Err(summary),
         proxy_port,
         trusted_changed: 0,
     }
@@ -653,7 +702,7 @@ fn reset_tor(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> Res
         }
     };
     let route = Route::Proxy(bridge_port);
-    let before = match wazi_router::probe_route(
+    let mut before = match wazi_router::probe_route(
         route.clone(),
         Instant::now() + Duration::from_secs(10),
         Duration::from_secs(4),
@@ -683,6 +732,17 @@ fn reset_tor(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> Res
         };
     }
 
+    let now = rotation_guard::now_ms();
+    if let Some(cd) = rotation_guard::active(now) {
+        let message = rotation_guard::wait_message(&cd, now);
+        con.bad(&message);
+        return ResetOutcome {
+            result: Err(message),
+            proxy_port: None,
+            trusted_changed: 0,
+        };
+    }
+
     let control_port = match tor_port {
         9050 => 9051,
         9150 => 9151,
@@ -697,7 +757,8 @@ fn reset_tor(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> Res
             trusted_changed: 0,
         };
     }
-    let mut failure = "every new Tor exit was still rate-limited.".to_owned();
+    let mut failure = "every new Tor exit was still rate-limited for free usage.".to_owned();
+    let mut extra = String::new();
     for attempt in 1..=3u32 {
         if attempt > 1 {
             sleep_ms(2_000);
@@ -717,6 +778,7 @@ fn reset_tor(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> Res
                 } else {
                     con.ok(format!("new Tor exit address: {} (was {})", trace.ip, before));
                 }
+                before = trace.ip.clone();
                 con.step("checking free usage on the new Tor exit...");
                 match confirm_usage(con, probe, route.clone()) {
                     Usage::Works => {
@@ -729,23 +791,30 @@ fn reset_tor(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> Res
                         };
                     }
                     Usage::Limited => {
-                        failure = "every new Tor exit was still rate-limited.".to_owned();
+                        failure = "every new Tor exit was still rate-limited for free usage.".to_owned();
+                        extra = usage_probe::QUOTA_GUIDANCE.to_owned();
                         con.step("still rate-limited; rotating again...");
                     }
                     Usage::Unverified => {
-                        failure = "could not verify free usage with the bundled CLI.".to_owned();
+                        failure = "could not verify free usage on the new Tor exit with the bundled CLI.".to_owned();
+                        extra = "Check that Tor can reach the internet and that the bundled CLI works, then try again.".to_owned();
                         con.step("the usage check did not return a clear answer; rotating again...");
                     }
                 }
             }
             Err(reason) => {
-                failure = format!("Tor rotated, but a new exit address could not be confirmed: {reason}.");
+                failure = format!("Tor rotated, but a new exit address could not be confirmed: {reason}");
                 con.step("the exit address did not change.");
             }
         }
     }
+    let summary = if extra.is_empty() {
+        failure
+    } else {
+        format!("{failure} {extra}")
+    };
     ResetOutcome {
-        result: Err(failure),
+        result: Err(summary),
         proxy_port: None,
         trusted_changed: 0,
     }
@@ -818,7 +887,8 @@ fn reset_verify_only(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs
         }
         Usage::Limited => ResetOutcome {
             result: Err(format!(
-                "Free usage is rate-limited through {label}. Wazi does not rotate this backend automatically. {hint}"
+                "Free usage is rate-limited through {label}. Wazi does not rotate this backend automatically. {hint} {}",
+                usage_probe::QUOTA_GUIDANCE
             )),
             proxy_port: None,
             trusted_changed: 0,
@@ -870,21 +940,25 @@ fn establish_rotation_route(con: &mut Console, cli: &Path, egress_port: u16) -> 
     }
 }
 
-/// Puts WARP back into a connected state, preferring the configured local proxy mode, and
-/// returns the local proxy port when WARP ends up connected in proxy mode.
+/// Puts WARP back into a verified, connected state and returns the local proxy port only when a
+/// real WARP trace succeeds through it.
 fn restore_warp(con: &mut Console, cli: Option<&Path>, fallback_port: u16) -> Option<u16> {
     let cli = cli?;
-    let port = match wazi_router::warp_mode(cli) {
-        Some(WarpMode::Proxy(port)) => port,
-        _ => fallback_port,
-    };
-    if let Err(err) = wazi_router::ensure_proxy(cli, port) {
-        con.step(format!("note: WARP local proxy mode could not be restored ({err}); connecting WARP in its current mode..."));
-        if let Err(connect_err) = wazi_router::connect_warp(cli) {
-            con.step(format!("note: WARP could not be reconnected ({connect_err})."));
+    match wazi_router::restore_warp_route(cli, fallback_port) {
+        Ok(port) => {
+            if wazi_router::current_route(Some(cli)) == Route::Proxy(port) {
+                con.step(format!("Cloudflare WARP's local proxy is verified again on 127.0.0.1:{port}."));
+                Some(port)
+            } else {
+                con.step("note: Cloudflare WARP's local proxy could not be verified after restoring it.");
+                None
+            }
+        }
+        Err(err) => {
+            con.step(format!("note: Cloudflare WARP's tunnel could not be restored ({err})."));
+            None
         }
     }
-    active_proxy_port(Some(cli))
 }
 
 fn active_proxy_port(cli: Option<&Path>) -> Option<u16> {
@@ -902,181 +976,10 @@ fn purge_identity(con: &mut Console) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Usage {
-    Works,
-    Limited,
-    Unverified,
-}
-
-/// Runs the bundled CLI up to three times and needs two clear successes to call the address
-/// usable, so a single flaky reply never declares free usage restored or limited by mistake.
+/// Runs the shared strict probe (two clean `WC_OK` replies out of three tries) and reports
+/// progress to the console.
 fn confirm_usage(con: &mut Console, probe: &Path, route: Route) -> Usage {
-    let mut successes = 0u32;
-    let mut limited = false;
-    let mut unverified = false;
-    let mut told_limited = false;
-    for _ in 0..3 {
-        match test_usage(probe, route.clone()) {
-            Usage::Works => {
-                successes += 1;
-                if successes >= 2 {
-                    return Usage::Works;
-                }
-            }
-            Usage::Limited => {
-                limited = true;
-                if !told_limited && successes == 0 {
-                    told_limited = true;
-                    con.step("free usage is still limited here...");
-                }
-            }
-            Usage::Unverified => unverified = true,
-        }
-    }
-    if limited {
-        Usage::Limited
-    } else {
-        if unverified {
-            con.step("could not verify free usage with the bundled CLI.");
-        }
-        Usage::Unverified
-    }
-}
-
-fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-    pipe.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    })
-}
-
-fn apply_cli_proxy_env(cmd: &mut Command, route: Route) {
-    cmd.env_remove("WAZI_PROXY");
-    match route {
-        Route::Proxy(port) => set_cli_proxy(cmd, format!("http://127.0.0.1:{port}")),
-        Route::Url(url) => set_cli_proxy(cmd, url),
-        Route::Direct => {
-            for key in [
-                "ALL_PROXY",
-                "all_proxy",
-                "HTTP_PROXY",
-                "http_proxy",
-                "HTTPS_PROXY",
-                "https_proxy",
-                "NO_PROXY",
-                "no_proxy",
-            ] {
-                cmd.env_remove(key);
-            }
-        }
-    }
-}
-
-fn set_cli_proxy(cmd: &mut Command, proxy: String) {
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-        cmd.env(key, &proxy);
-    }
-    cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
-    let mut parts: Vec<String> = Vec::new();
-    for key in ["NO_PROXY", "no_proxy"] {
-        if let Ok(value) = std::env::var(key) {
-            for piece in value.split(',') {
-                let piece = piece.trim();
-                if !piece.is_empty()
-                    && piece != "*"
-                    && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece))
-                {
-                    parts.push(piece.to_owned());
-                }
-            }
-        }
-    }
-    for loopback in ["127.0.0.1", "localhost", "::1"] {
-        if !parts.iter().any(|part| part.eq_ignore_ascii_case(loopback)) {
-            parts.push(loopback.to_owned());
-        }
-    }
-    let joined = parts.join(",");
-    cmd.env("NO_PROXY", &joined).env("no_proxy", &joined);
-}
-
-/// Runs `opencode-cli run --standalone` on a throwaway profile so no saved sign-in, config or
-/// session database can influence the answer. `WC_OK` with exit code 0 means free usage works;
-/// a free-limit error means this egress address is still rate-limited.
-fn test_usage(probe: &Path, route: Route) -> Usage {
-    let root = std::env::temp_dir().join("wazi-usage-probe");
-    let _ = std::fs::remove_dir_all(&root);
-    for directory in ["data", "config", "state", "cache"] {
-        if std::fs::create_dir_all(root.join(directory)).is_err() {
-            return Usage::Unverified;
-        }
-    }
-    let mut cmd = Command::new(probe);
-    cmd.args(["run", "--standalone", "--model", PROBE_MODEL, PROBE_PROMPT])
-        .current_dir(&root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .env("XDG_CACHE_HOME", root.join("cache"));
-    for key in [
-        "OPENCODE_CONFIG",
-        "OPENCODE_CONFIG_DIR",
-        "OPENCODE_CONFIG_CONTENT",
-        "OPENCODE_DB",
-    ] {
-        cmd.env_remove(key);
-    }
-    apply_cli_proxy_env(&mut cmd, route);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let Ok(mut child) = cmd.spawn() else { return Usage::Unverified };
-    let out_reader = read_pipe::<ChildStdout>(child.stdout.take());
-    let err_reader = read_pipe::<ChildStderr>(child.stderr.take());
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let mut status = None;
-    loop {
-        match child.try_wait() {
-            Ok(Some(done)) => {
-                status = Some(done);
-                break;
-            }
-            Ok(None) => {}
-            Err(_) => break,
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break;
-        }
-        sleep_ms(100);
-    }
-    let mut text = String::new();
-    if let Some(reader) = out_reader
-        && let Ok(bytes) = reader.join()
-    {
-        text.push_str(&String::from_utf8_lossy(&bytes));
-    }
-    text.push('\n');
-    if let Some(reader) = err_reader
-        && let Ok(bytes) = reader.join()
-    {
-        text.push_str(&String::from_utf8_lossy(&bytes));
-    }
-    let lower = text.to_lowercase();
-    if lower.contains("free usage limit") || lower.contains("freeusagelimiterror") {
-        return Usage::Limited;
-    }
-    match status {
-        Some(done) if done.success() && text.contains("WC_OK") => Usage::Works,
-        _ => Usage::Unverified,
-    }
+    usage_probe::confirm_usage(probe, route, &mut |line| con.step(line))
 }
 
 fn relaunch(cfg: &Config, proxy_port: Option<u16>) -> Result<(), String> {

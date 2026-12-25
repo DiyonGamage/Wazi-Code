@@ -1,4 +1,4 @@
-Wazi Code 0.7.1   /   Windows x64
+Wazi Code 0.7.2   /   Windows x64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
@@ -179,6 +179,39 @@ Egress router (optional)
   cannot bypass the chosen route. Reset usage follows the selected backend:
   WARP rotates as before, Tor rotates circuits, and Proxy/WireGuard only
   verify free usage and clear the saved sign-in when it works.
+
+New in 0.7.2
+  IP rotation now only succeeds when free usage is verified working on the
+  new address (the same strict probe as Reset usage). Every new WARP address,
+  every Tor exit and every automatic rotation is checked before success is
+  reported, the saved sign-in is cleared and the hold is dropped. If the
+  result is still rate-limited or unclear, the hold stays and rotation backs
+  off instead of claiming success.
+
+  Cloudflare registration limited? When Cloudflare refuses a new
+  registration, all rotation paths pause for 45 minutes and show
+  "Rotate IP - paused until HH:MM". A fresh registration replaces the old
+  one in place, so a refusal never leaves WARP unregistered.
+
+  WARP Connected is no longer treated as healthy. The dialog shows the
+  Service state separately from Tunnel health. Tunnel: OK means proxy mode
+  is on, 127.0.0.1 is listening, WARP owns the port and a real trace passes
+  through it with warp=on. Missing listeners, HTTP 502 and port conflicts
+  each get a specific message. Repair WARP restarts the CloudflareWARP
+  service, re-applies proxy mode, reconnects and re-checks the tunnel.
+
+  Free-limit panel: explains that OpenCode Zen free usage is counted per
+  network address (IP) per UTC day, shared across free models, and resets
+  at 00:00 UTC (shared WARP IPs may already be used up). The reset time
+  shows a countdown, and "Check free usage now" clears the local hold to ask
+  the provider again. Reset usage checks and repairs a broken WARP tunnel
+  before it asks Cloudflare for a new registration.
+
+  Version 0.7.2 is shown in the Egress dialog footer with a warning when
+  you are running a copy other than the default install. Copy diagnostics
+  copies version, backend, redacted proxy, WARP service/tunnel health,
+  cooldown and recent steps (no passwords). Check updates opens the GitHub
+  releases page.
 
 New in 0.7.1
   Free usage limit is now fully automatic. When the limit hits, Wazi resets

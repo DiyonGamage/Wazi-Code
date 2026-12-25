@@ -1,4 +1,4 @@
-Wazi Code 0.7.1   /   Build on Windows x64
+Wazi Code 0.7.2   /   Build on Windows x64
 
 Extract the entire source ZIP to a short writable path such as C:\src\Wazi.
 Keep the hidden .cargo folder and the other source files together.

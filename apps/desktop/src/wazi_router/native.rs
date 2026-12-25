@@ -11,7 +11,7 @@ use rune::{El, Key, TextEdit, Tx, row, spacer, text};
 use rune_kit::{ButtonVariant, TextInput};
 
 use super::{Backend, Job, Msg, Prefs, Report, load_prefs, save_prefs, worker::run_job};
-use crate::{App, pickers::PickerHost as _};
+use crate::{App, pickers::PickerHost as _, rotation_guard, wazi_version};
 
 const ID: &str = "dialog.wazi.egress";
 const TITLE: rune::TextStyle = rune::TextStyle::new(20.0, 560.0).lh(28.0).tracking(-0.4);
@@ -73,6 +73,25 @@ struct RouterState {
     proxy_edit: TextEdit,
     tor_port_edit: TextEdit,
     wg_edit: TextEdit,
+    /// Shared IP-rotation cooldown (Cloudflare refused a new registration), refreshed by `poll`.
+    cooldown: Option<rotation_guard::Cooldown>,
+    last_cooldown_check_ms: i64,
+}
+
+fn refresh_cooldown_state(state: &mut RouterState, wall: i64, force: bool) -> bool {
+    let expired = state.cooldown.as_ref().is_some_and(|cd| wall >= cd.until);
+    if !force
+        && !expired
+        && state.last_cooldown_check_ms > 0
+        && wall.abs_diff(state.last_cooldown_check_ms) < 1_000
+    {
+        return false;
+    }
+    state.last_cooldown_check_ms = wall;
+    let next = rotation_guard::active(wall);
+    let changed = next != state.cooldown;
+    state.cooldown = next;
+    changed
 }
 
 fn auto_retry_ms(failures: u32) -> i64 {
@@ -235,6 +254,22 @@ fn spawn_job(s: &mut App, job: Job) -> bool {
     if busy(s) {
         return false;
     }
+    if matches!(job, Job::Rotate { .. }) {
+        let wall = rotation_guard::now_ms();
+        if let Some(cd) = rotation_guard::active(wall) {
+            let message = rotation_guard::wait_message(&cd, wall);
+            {
+                let state = s.kernel.slots.get_mut(&STATE);
+                state.cooldown = Some(cd);
+                state.last_cooldown_check_ms = wall;
+                push_line(state, message.clone());
+            }
+            if matches!(job, Job::Rotate { auto: false }) {
+                crate::status_toast::say(s, "Egress router", &message);
+            }
+            return false;
+        }
+    }
     let clears_limit = matches!(job, Job::Rotate { .. });
     let auto_rotate = matches!(job, Job::Rotate { auto: true });
     let deactivate = matches!(job, Job::Deactivate { .. });
@@ -298,6 +333,8 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
         state.loaded = true;
         state.last_watch_ms = now - WATCH_MS;
         state.proxy_alive = None;
+        state.cooldown = None;
+        state.last_cooldown_check_ms = 0;
         changed = true;
     }
     loop {
@@ -340,15 +377,24 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                         || outcome.wireguard.is_some()
                         || (deactivate && outcome.ok);
                     // Refresh route health on every finished job; enabling routing already
-                    // verified the route is live.
+                    // verified the route is live. WARP reports health from its tunnel check
+                    // (proxy mode + connected + listening + real WARP trace), not from the
+                    // service's Connected status alone; the other backends use `connected`.
                     state.proxy_alive = if !state.prefs.enabled {
                         None
                     } else if outcome.ok && outcome.enable_routing {
                         Some(true)
+                    } else if let Some(report) = &outcome.report {
+                        Some(if report.backend == "warp" {
+                            report.tunnel_ok
+                        } else {
+                            report.connected
+                        })
                     } else {
                         state.proxy_alive
                     };
                     state.last_watch_ms = *s.now_ms;
+                    state.last_cooldown_check_ms = 0;
                     if let Some(report) = &outcome.report {
                         state.report = Some(report.clone());
                     }
@@ -428,6 +474,17 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    let wall = rotation_guard::now_ms();
+    {
+        let state = s.kernel.slots.get_mut(&STATE);
+        if refresh_cooldown_state(state, wall, false) {
+            changed = true;
+        }
+    }
+    if let Some(until) = s.kernel.slots.get(&STATE).cooldown.as_ref().map(|cd| cd.until) {
+        let wait = (until - wall).clamp(250, 30_000) as u64;
+        tx.wake_after(Duration::from_millis(wait));
+    }
     // Background route watchdog: every 8 s while routing is on, a worker thread checks that the
     // enabled route is still reachable. A dead route shows `Check` in the sidebar/titlebar and a
     // warning in the status text instead of a stale `On`.
@@ -500,6 +557,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             state.auto_failures = 0;
         }
     }
+    let cooldown_active = s.kernel.slots.get(&STATE).cooldown.is_some();
     let due = {
         let state = s.kernel.slots.get(&STATE);
         let elapsed = now.saturating_sub(state.last_auto_ms);
@@ -524,6 +582,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             && state.prefs.auto
             && matches!(state.phase, Phase::Idle)
             && hold.is_some()
+            && !cooldown_active
             && elapsed >= gap
     };
     if due {
@@ -538,10 +597,14 @@ fn status_text(state: &RouterState) -> String {
     let routing = if prefs.enabled { "On" } else { "Off" };
     let auto = if prefs.auto { "On" } else { "Off" };
     let watch = if prefs.enabled && state.proxy_alive == Some(false) {
-        format!(
-            "\nThe {} route is not reachable. Check it and turn Routing off and on again.",
-            prefs.backend.label()
-        )
+        if prefs.backend == Backend::Warp {
+            "\nThe Cloudflare WARP route is not reachable: the tunnel itself (not only the WARP service status) must pass a real WARP trace. Use Repair WARP, then turn Routing off and on again.".to_owned()
+        } else {
+            format!(
+                "\nThe {} route is not reachable. Check it and turn Routing off and on again.",
+                prefs.backend.label()
+            )
+        }
     } else {
         String::new()
     };
@@ -557,9 +620,13 @@ fn status_text(state: &RouterState) -> String {
     } else {
         String::new()
     };
+    let cooldown = match &state.cooldown {
+        Some(cd) => format!("\n{}", rotation_guard::wait_message(cd, rotation_guard::now_ms())),
+        None => String::new(),
+    };
     let Some(report) = &state.report else {
         return format!(
-            "Backend {} · Routing {routing}\nOpen Refresh to check the route.{watch}{trusted}",
+            "Backend {} · Routing {routing}\nOpen Refresh to check the route.{watch}{trusted}{cooldown}",
             prefs.backend.label()
         );
     };
@@ -572,24 +639,40 @@ fn status_text(state: &RouterState) -> String {
         let auto_line = format!("Routing {routing} · Auto-rotate {auto}");
         if report.cli.is_none() {
             return format!(
-                "Cloudflare WARP is not installed yet.\n{auto_line} · 127.0.0.1:{}{watch}{trusted}",
+                "Cloudflare WARP is not installed yet.\n{auto_line} · 127.0.0.1:{}{watch}{trusted}{cooldown}",
                 prefs.port
             );
         }
-        let conn = if report.connected { "Connected" } else { "Disconnected" };
+        let service = if report.connected { "Connected" } else { "Disconnected" };
+        let managed = if report.managed {
+            " (organization managed · rotation disabled)"
+        } else {
+            ""
+        };
+        let tunnel = if !report.tunnel.is_empty() {
+            report.tunnel.clone()
+        } else if report.tunnel_ok {
+            "OK".to_owned()
+        } else {
+            "DOWN · not checked yet".to_owned()
+        };
+        let owner = if report.port_owner.is_empty() {
+            String::new()
+        } else {
+            format!(" · port owner: {}", report.port_owner)
+        };
         let ip = if report.ip.is_empty() { "—".to_owned() } else { report.ip.clone() };
         let warp = if report.warp.is_empty() { "—".to_owned() } else { report.warp.clone() };
-        let managed = if report.managed { " (organization managed)" } else { "" };
         return format!(
-            "WARP {} · {} · {conn}{managed}\n{ip} · warp={warp}\n{auto_line}{detail}{watch}{trusted}",
-            report.version, report.mode
+            "WARP {} · {} · 127.0.0.1:{}\nService: {service}{managed} · Tunnel: {tunnel}{owner}\n{ip} · warp={warp}\n{auto_line}{detail}{watch}{trusted}{cooldown}",
+            report.version, report.mode, report.port
         );
     }
     let conn = if report.connected { "Ready" } else { "Not ready" };
     let ip = if report.ip.is_empty() { "—".to_owned() } else { report.ip.clone() };
     let warp = if report.warp.is_empty() { "—".to_owned() } else { report.warp.clone() };
     format!(
-        "{} · {} · {conn}\n{ip} · warp={warp}\nRouting {routing}{detail}{watch}{trusted}",
+        "{} · {} · {conn}\n{ip} · warp={warp}\nRouting {routing}{detail}{watch}{trusted}{cooldown}",
         prefs.backend.label(),
         report.mode
     )
@@ -597,11 +680,133 @@ fn status_text(state: &RouterState) -> String {
 
 fn backend_hint(backend: Backend) -> &'static str {
     match backend {
-        Backend::Warp => "Routes the engine through Cloudflare WARP's local proxy. Auto-rotate gets a fresh address when the free limit is hit.",
-        Backend::Proxy => "Send the engine through your own HTTP(S) or SOCKS5 proxy. SOCKS5 runs through a local loopback bridge. Credentials stay on this PC.",
-        Backend::Tor => "Use your system Tor's SOCKS port (default 9050) through a local bridge. Rotation needs Tor's ControlPort (9051) with cookie or password auth.",
-        Backend::WireGuard => "Activate a full-tunnel WireGuard .conf with the system WireGuard for Windows app; the engine then goes direct through that system tunnel.",
+        Backend::Warp => "Routes the engine through Cloudflare WARP's local proxy. WARP's service status is checked separately from tunnel health: a real WARP trace must pass through 127.0.0.1. Auto-rotate gets a fresh address when free usage is limited; every new address is verified before Wazi switches to it. If WARP is stuck, use Repair WARP.",
+        Backend::Proxy => "Send the engine through your own HTTP(S) or SOCKS5 proxy. SOCKS5 runs through a local loopback bridge. Credentials stay on this PC and are never shown in diagnostics.",
+        Backend::Tor => "Use your system Tor's SOCKS port (default 9050) through a local bridge. Rotation needs Tor's ControlPort (9051) with cookie or password auth; each new exit is verified for free usage before it is kept.",
+        Backend::WireGuard => "Activate a full-tunnel WireGuard .conf with the system WireGuard for Windows app; the engine then goes direct through that system tunnel. This backend is not rotated automatically.",
     }
+}
+
+/// Redacted, copy-pasteable diagnostics for support: version, install location check, backend
+/// settings (proxy credentials hidden), WARP service vs tunnel health, cooldown and recent steps.
+fn diagnostics_text(state: &RouterState) -> String {
+    let prefs = &state.prefs;
+    let mut out = String::new();
+    out.push_str("Wazi Code diagnostics\n");
+    out.push_str(&format!(
+        "Wazi Code version: {} (running {})\n",
+        wazi_version::WAZI_VERSION,
+        wazi_version::running_version()
+    ));
+    match wazi_version::install_mismatch() {
+        Some(note) => out.push_str(&format!("Install warning: {note}\n")),
+        None => out.push_str("Install: running copy is the default install, or no default install was found.\n"),
+    }
+    out.push_str(&format!(
+        "Backend: {}\nRouting: {} · Auto-rotate: {}\nRoute health: {}\n",
+        prefs.backend.label(),
+        if prefs.enabled { "On" } else { "Off" },
+        if prefs.auto { "On" } else { "Off" },
+        match state.proxy_alive {
+            Some(true) => "reachable",
+            Some(false) => "not reachable",
+            None => "not checked",
+        }
+    ));
+    match prefs.backend {
+        Backend::Warp => out.push_str(&format!("WARP proxy port: 127.0.0.1:{}\n", prefs.port)),
+        Backend::Proxy => {
+            let proxy = if prefs.proxy.trim().is_empty() {
+                "not set".to_owned()
+            } else {
+                match super::ProxySpec::parse(&prefs.proxy) {
+                    Ok(spec) => spec.redacted(),
+                    Err(_) => "(invalid proxy URL)".to_owned(),
+                }
+            };
+            out.push_str(&format!("Proxy (redacted): {proxy}\n"));
+        }
+        Backend::Tor => out.push_str(&format!(
+            "Tor SOCKS: 127.0.0.1:{} · control password: {}\n",
+            prefs.tor_port,
+            if prefs.tor_password.is_empty() { "not set" } else { "set (hidden)" }
+        )),
+        Backend::WireGuard => out.push_str(&format!(
+            "WireGuard config: {} · tunnel: {}\n",
+            if prefs.wg_config.trim().is_empty() { "not set" } else { "set" },
+            if prefs.wg_tunnel.trim().is_empty() { "not running" } else { &prefs.wg_tunnel }
+        )),
+    }
+    if prefs.trusted_restore != 0 {
+        out.push_str(&format!(
+            "WARP trusted-network toggles switched off: {}\n",
+            super::trusted_mask_label(prefs.trusted_restore)
+        ));
+    }
+    if let Some(report) = &state.report {
+        if report.backend == "warp" {
+            out.push_str(&format!(
+                "WARP CLI: {}\nWARP version: {}\nWARP mode: {}\n",
+                report.cli.as_deref().unwrap_or("not installed"),
+                if report.version.is_empty() { "—" } else { &report.version },
+                if report.mode.is_empty() { "—" } else { &report.mode }
+            ));
+            out.push_str(&format!(
+                "WARP service: {}\nWARP tunnel: {} (ok={})\nWARP proxy listening: {} on 127.0.0.1:{}\n",
+                if report.connected { "Connected" } else { "Disconnected" },
+                if !report.tunnel.is_empty() {
+                    report.tunnel.as_str()
+                } else if report.tunnel_ok {
+                    "OK"
+                } else {
+                    "unknown"
+                },
+                report.tunnel_ok,
+                if report.listening { "yes" } else { "no" },
+                report.port
+            ));
+            if !report.port_owner.is_empty() {
+                out.push_str(&format!("WARP port owner: {}\n", report.port_owner));
+            }
+            out.push_str(&format!(
+                "WARP managed: {}\nAddress: {} · warp={}\n",
+                if report.managed { "yes" } else { "no" },
+                if report.ip.is_empty() { "—" } else { &report.ip },
+                if report.warp.is_empty() { "—" } else { &report.warp }
+            ));
+            if !report.detail.is_empty() {
+                out.push_str(&format!("Detail: {}\n", report.detail));
+            }
+        } else {
+            out.push_str(&format!(
+                "Route: {} · ready={}\nAddress: {} · warp={}\n",
+                report.mode,
+                report.connected,
+                if report.ip.is_empty() { "—" } else { &report.ip },
+                if report.warp.is_empty() { "—" } else { &report.warp }
+            ));
+        }
+    } else {
+        out.push_str("Report: not checked yet\n");
+    }
+    if let Some(cd) = &state.cooldown {
+        out.push_str(&format!(
+            "IP rotation cooldown: active until {} ({})\n",
+            rotation_guard::datetime_label(cd.until),
+            cd.reason
+        ));
+    } else {
+        out.push_str("IP rotation cooldown: none\n");
+    }
+    if state.lines.is_empty() {
+        out.push_str("Recent steps: none\n");
+    } else {
+        out.push_str("Recent steps:\n");
+        for line in &state.lines {
+            out.push_str(&format!("  - {line}\n"));
+        }
+    }
+    out
 }
 
 fn card(s: &App, p: &Pal) -> El {
@@ -613,7 +818,19 @@ fn card(s: &App, p: &Pal) -> El {
         Backend::Warp => state.report.as_ref().is_some_and(|r| r.cli.is_some()),
         _ => true,
     };
-    let rotate_allowed = matches!(state.prefs.backend, Backend::Warp | Backend::Tor) && installed;
+    let warp_report = state.report.as_ref().filter(|r| r.backend == "warp");
+    let warp_managed = state.prefs.backend == Backend::Warp && warp_report.is_some_and(|r| r.managed);
+    let rotate_allowed = matches!(state.prefs.backend, Backend::Warp | Backend::Tor) && installed && !warp_managed;
+    let cooldown_until = state
+        .cooldown
+        .as_ref()
+        .map(|cd| cd.until)
+        .filter(|until| *until > rotation_guard::now_ms());
+    let repair_allowed = state.prefs.backend == Backend::Warp
+        && installed
+        && (state.proxy_alive == Some(false)
+            || ((state.prefs.enabled || warp_report.is_some_and(|r| r.connected))
+                && warp_report.is_some_and(|r| !r.tunnel_ok)));
     let status = status_text(state);
     let tail: Vec<String> = state.lines.iter().rev().take(3).cloned().collect();
     let mut card = widgets::dialog_card(p, DialogKind::Form)
@@ -747,14 +964,29 @@ fn card(s: &App, p: &Pal) -> El {
                 .key("wazi-egress-refresh"),
         );
     if rotate_allowed {
+        let (rotate_label, cooling) = match cooldown_until {
+            Some(until) => (format!("Rotate IP · paused until {}", rotation_guard::time_label(until)), true),
+            None => ("Rotate IP".to_owned(), false),
+        };
         actions = actions.child(
-            widgets::button("Rotate IP", ButtonVariant::Contrast)
-                .disabled(working)
+            widgets::button(rotate_label, ButtonVariant::Contrast)
+                .disabled(working || cooling)
                 .on_press(|s: &mut App, _tx: &mut Tx| {
                     spawn_job(s, Job::Rotate { auto: false });
                 })
                 .build(k)
                 .key("wazi-egress-rotate"),
+        );
+    }
+    if repair_allowed {
+        actions = actions.child(
+            widgets::button("Repair WARP", ButtonVariant::Contrast)
+                .disabled(working)
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    spawn_job(s, Job::Repair);
+                })
+                .build(k)
+                .key("wazi-egress-repair"),
         );
     }
     if state.prefs.backend == Backend::Warp && !installed {
@@ -860,7 +1092,38 @@ fn card(s: &App, p: &Pal) -> El {
             .key("wazi-egress-auto"),
         );
     }
-    card.child(
+    let running = wazi_version::running_version();
+    let mismatch = wazi_version::install_mismatch();
+    let footer = row()
+        .mt(4.0)
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(text(format!("Wazi Code {running}")).font(widgets::BODY).color(p.faint))
+        .child(spacer())
+        .child(
+            widgets::button("Copy diagnostics", ButtonVariant::Ghost)
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    let text = diagnostics_text(s.kernel.slots.get(&STATE));
+                    tx.copy_rich(rune::ClipboardContent::new(text));
+                    crate::status_toast::say(
+                        s,
+                        "Diagnostics",
+                        "Copied to the clipboard (no passwords or proxy credentials included).",
+                    );
+                })
+                .build(k)
+                .key("wazi-egress-copy-diagnostics"),
+        )
+        .child(
+            widgets::button("Check updates", ButtonVariant::Ghost)
+                .on_press(|_s: &mut App, tx: &mut Tx| {
+                    crate::open_in::open_external(tx, wazi_version::RELEASES_URL);
+                })
+                .build(k)
+                .key("wazi-egress-check-updates"),
+        );
+    let mut card = card.child(
         bottom.child(spacer()).child(
             widgets::button("Done", ButtonVariant::Contrast)
                 .on_press(|s: &mut App, tx: &mut Tx| close(s, tx))
@@ -868,5 +1131,15 @@ fn card(s: &App, p: &Pal) -> El {
                 .key("wazi-egress-done")
                 .autofocus(),
         ),
-    )
+    );
+    card = card.child(footer);
+    if let Some(note) = &mismatch {
+        card = card.child(
+            text(format!("Version warning: {note}"))
+                .font(widgets::BODY)
+                .color(p.warning)
+                .wrap(),
+        );
+    }
+    card
 }

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use opencode_i18n::t;
 use opencode_kernel::{Feature, KernelBuilder, Slot};
+use opencode_ui::focus::FocusExt as _;
 use opencode_ui::palette::{Elevate as _, Pal};
 use opencode_ui::style::{UI, UI_MED, dock_w};
 use rune::machine::Effects;
@@ -22,10 +23,16 @@ use crate::{App, Route};
 
 const STORAGE_NS: &str = "opencode.global.dat";
 const STORAGE_KEY: &str = "free-limit";
-/// OpenCode Zen always says when free usage resets; covers a refusal without a delay or out of range.
-const FALLBACK_RESET_MS: i64 = 3_600_000;
+/// Plain-language note on how OpenCode Zen counts free usage (kept literal so every locale shows it).
+pub(crate) const QUOTA_NOTE: &str = "OpenCode Zen counts free usage per network address (IP) per UTC day, shared across its free models. It is refused before inference and resets at 00:00 UTC. Shared Cloudflare WARP addresses are often already used up.";
 /// `MAX_RETRY_AFTER_MS` (`usage-exceeded-dialogs.tsx:21`): 45 days.
 const MAX_RETRY_AFTER_MS: i64 = 45 * 86_400_000;
+
+/// Next 00:00 UTC after `now_ms`: OpenCode Zen's per-network daily free usage resets then.
+fn next_utc_midnight_ms(now_ms: i64) -> i64 {
+    const DAY_MS: i64 = 86_400_000;
+    (now_ms.div_euclid(DAY_MS) + 1).saturating_mul(DAY_MS)
+}
 
 pub(crate) static FREE_LIMIT: Slot<FreeLimit> = Slot::new();
 
@@ -92,7 +99,7 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
         (_, Event::Hydrated { .. }) => Effects::none(),
         (_, Event::LimitHit { created_ms, retry_after_ms }) => {
             let at = limit_reset_at(created_ms, retry_after_ms)
-                .unwrap_or_else(|| created_ms.saturating_add(FALLBACK_RESET_MS));
+                .unwrap_or_else(|| next_utc_midnight_ms(created_ms));
             *state = State::Active { reset_at: Some(at) };
             Effects::one(Effect::Persist(Some(at)))
         }
@@ -226,11 +233,58 @@ fn arm_expiry(s: &App, tx: &mut Tx) {
     tx.wake_after(Duration::from_millis(remaining_ms as u64));
 }
 
+fn duration_label(ms: i64) -> String {
+    let mins = ((ms.max(0) + 59_999) / 60_000).max(1);
+    if mins >= 60 {
+        let hours = mins / 60;
+        let rest = mins % 60;
+        if rest == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {rest}m")
+        }
+    } else {
+        format!("{mins}m")
+    }
+}
+
 fn formatted_reset(reset_at: Option<i64>, now_ms: i64) -> Option<String> {
     let at = reset_at?;
     let (t, today) = (LocalTime::at(at), LocalTime::at(now_ms));
     let same_day = (t.year, t.month, t.day) == (today.year, today.month, today.day);
-    Some(if same_day { short_time(t) } else { date_time(t) })
+    let time = if same_day { short_time(t) } else { date_time(t) };
+    if at > now_ms {
+        Some(format!("{time} (in {})", duration_label(at - now_ms)))
+    } else {
+        Some(time)
+    }
+}
+
+/// Neutral action that drops the local hold so the provider is asked again. OpenCode Zen still
+/// refuses before inference when the network is used up, so the hold simply returns.
+fn check_usage_button(p: &Pal) -> El {
+    let label = "Check free usage now";
+    row()
+        .key("session-free-limit-check")
+        .role("button")
+        .label_static(label)
+        .h(24.0)
+        .px(6.0)
+        .center()
+        .radius(4.0)
+        .hover(p.hover)
+        .press(p.pressed)
+        .focus_inset(p)
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            clear(s);
+            tx.animated();
+            crate::status_toast::say(
+                s,
+                "Free usage",
+                "Checking again. OpenCode Zen re-checks the limit before inference, so if this network is still used up today the free-limit panel returns right away. Free usage resets at 00:00 UTC.",
+            );
+        })
+        .child(text(label).font(UI_MED).color(p.faint))
 }
 
 /// `SessionFreeLimitPanel` (`free-limit-panel.tsx:93-132`): stands in for the composer while
@@ -279,7 +333,15 @@ pub(crate) fn panel(s: &App, p: &Pal) -> El {
                 .pr(4.0)
                 .pt(4.0)
                 .child(text(t!("session.freeLimit.title")).font(UI_MED).color(p.text))
-                .child(text(description).font(UI.features("\"tnum\"")).color(p.muted).wrap()),
+                .child(text(description).font(UI.features("\"tnum\"")).color(p.muted).wrap())
+                .child(
+                    text(QUOTA_NOTE)
+                        .font(UI)
+                        .color(p.faint)
+                        .wrap()
+                        .pt(4.0),
+                )
+                .child(row().w_full().pt(6.0).child(check_usage_button(p))),
         )
         .child(
             row()
