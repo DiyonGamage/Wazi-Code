@@ -225,7 +225,11 @@ PersistentKeepalive = 25
 
     #[test]
     fn accepts_full_tunnel_config() {
-        let summary = validate_config(Path::new(r"C:\keys\wg-home.conf"), FULL).unwrap();
+        #[cfg(windows)]
+        let path = Path::new(r"C:\keys\wg-home.conf");
+        #[cfg(not(windows))]
+        let path = Path::new("/keys/wg-home.conf");
+        let summary = validate_config(path, FULL).unwrap();
         assert_eq!(summary.tunnel, "wg-home");
         assert_eq!(summary.peers, 1);
         assert!(summary.default_ipv4 && summary.default_ipv6);
@@ -249,10 +253,15 @@ PersistentKeepalive = 25
 
     #[test]
     fn tunnel_names_follow_file_stem_rules() {
-        assert_eq!(tunnel_name(Path::new("C:\\wg\\home-wg_1.conf")).unwrap(), "home-wg_1");
-        assert!(tunnel_name(Path::new("C:\\wg\\bad;name.conf")).is_err());
-        assert!(tunnel_name(Path::new("C:\\wg\\.hidden.conf")).is_err());
-        assert!(tunnel_name(Path::new("C:\\wg\\name.txt")).is_err());
+        #[cfg(windows)]
+        let dir = "C:\\wg\\";
+        #[cfg(not(windows))]
+        let dir = "/wg/";
+        let path = |name: &str| std::path::PathBuf::from(format!("{dir}{name}"));
+        assert_eq!(tunnel_name(&path("home-wg_1.conf")).unwrap(), "home-wg_1");
+        assert!(tunnel_name(&path("bad;name.conf")).is_err());
+        assert!(tunnel_name(&path(".hidden.conf")).is_err());
+        assert!(tunnel_name(&path("name.txt")).is_err());
         assert!(validate_tunnel_name(&"a".repeat(49)).is_err());
     }
 
