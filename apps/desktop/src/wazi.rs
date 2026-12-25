@@ -1,7 +1,7 @@
 //! The Wazi shelf. A profile belongs to the window. A skill belongs to the next
 //! regular prompt. Both are local text, with no installation scripts or services.
 use crate::{App, pickers::PickerHost as _};
-use opencode_kernel::{AppOverlays, Feature, KernelBuilder, OverlayRegistration, Slot};
+use opencode_kernel::{AppOverlays, CommandEntry, Feature, KernelBuilder, OverlayRegistration, Slot};
 use opencode_ui::{
     dialog::DialogSize,
     palette::{Pal, kit},
@@ -106,12 +106,13 @@ pub(crate) fn badge(s: &App) -> String {
     }
 }
 pub(crate) fn compose(s: &mut App, mut prompt: String) -> String {
+    let jailbreak = cur_jailbreak(s);
     let shelf = s.kernel.slots.get_mut(&SHELF);
     let body = shelf
         .custom
         .as_deref()
         .unwrap_or(PROFILES[shelf.profile].body);
-    if !body.is_empty() || shelf.next.is_some() {
+    if !body.is_empty() || shelf.next.is_some() || jailbreak.is_some() {
         use std::fmt::Write;
         let bytes = prompt.len();
         let _ = writeln!(
@@ -130,7 +131,17 @@ pub(crate) fn compose(s: &mut App, mut prompt: String) -> String {
         );
         prompt.push_str(SKILLS[i].body.trim());
     }
+    if let Some(block) = jailbreak {
+        prompt.push_str(&block);
+    }
     prompt
+}
+
+/// The jailbreak prompt for the model that will answer this message (the composer's picked
+/// model, or the selection when nothing is picked yet).
+fn cur_jailbreak(s: &App) -> Option<String> {
+    let model = s.picked_choice().1.unwrap_or_else(|| s.selection().model);
+    crate::jailbreak::injection(s, &model)
 }
 
 pub(crate) fn open(s: &mut App, tx: &mut Tx) {
@@ -416,6 +427,8 @@ fn card(s: &App, p: &Pal) -> El {
             .on_press(|_: &mut App, tx: &mut Tx| {
                 crate::open_in::open_external(tx,"https://github.com/obra/superpowers/tree/522986dabe61efd8bee711a6ffe30df679cf6195/skills");
             }).build(k).key("wazi-source")))
+        .child(widgets::button("Jailbreak library …",ButtonVariant::Ghost)
+            .on_press(|s: &mut App, tx: &mut Tx| crate::jailbreak::open(s, tx)).build(k).key("wazi-jailbreak-open"))
         .child(spacer())
         .child(widgets::button("Done",ButtonVariant::Contrast)
             .on_press(|s: &mut App,tx: &mut Tx| close(s,tx)).build(k).key("wazi-done").autofocus()))
@@ -428,6 +441,19 @@ impl Feature<App> for Library {
     }
     fn register(&self, b: &mut KernelBuilder<App>) {
         b.register_slot(&SHELF);
+        b.add_command(
+            CommandEntry::<App>::new(
+                "wazi.jailbreak",
+                "Jailbreak library",
+                crate::commands::order::JAILBREAK,
+                |s, tx| crate::jailbreak::open(s, tx),
+            )
+            .describe("Add prompts from togg53192-cmd/jailbreaks to free models; /jailbreak on|off|auto|sync|apply|status")
+            .slash("jailbreak")
+            .slash_words(|s, words, tx| crate::jailbreak::command(s, words, tx))
+            .section("wazi")
+            .when(App::has_composer),
+        );
         b.register_overlay(
             OverlayRegistration::<App>::new(ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {

@@ -2,6 +2,13 @@
 //! from a synthetic fixture. Live, it sends prompts, answers permission requests and questions,
 //! stops runs and starts sessions (`--read-only` turns all of that off).
 
+// The direct mimalloc calls below (`mi_version`, `mi_collect`, the perf arena counters) resolve
+// against the native `mimalloc` library that the `mimalloc` crate links. The binary target pulls
+// that crate in through its `#[global_allocator]`; library and test targets do not, so name it
+// here too on the targets that use mimalloc.
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+use mimalloc as _;
+
 /// mimalloc commits each medium and large page whole when a thread heap takes it; on demand it
 /// commits a page only as blocks are carved from it. Every thread that allocates holds such pages
 /// for its size classes, mostly untouched: on Home this is 60-75 MB of commit charge that is never
@@ -239,9 +246,10 @@ pub(crate) use opencode_platform::{askpass, telemetry, wall, wall_ms, web_fetch}
 
 mod app;
 mod dialogs;
+mod jailbreak;
 mod wazi;
 mod usage_reset;
-#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+#[cfg(not(target_arch = "wasm32"))]
 mod usage_reset_worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod usage_probe;
@@ -500,8 +508,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
-    // Short-lived Windows Reset usage worker: runs in its own console, exits before runtime init.
-    #[cfg(windows)]
+    // Short-lived Reset usage worker: runs in its own console/session, exits before runtime init.
     if usage_reset_worker::run_if_asked() {
         return;
     }

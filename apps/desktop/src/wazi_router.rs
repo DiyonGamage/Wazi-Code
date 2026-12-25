@@ -109,10 +109,11 @@ impl Default for Prefs {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prefs_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return Some(PathBuf::from(appdata).join("wazi-code").join("egress.json"));
     }
-    crate::dirs::data().map(|d| d.join("wazi-code").join("egress.json"))
+    crate::dirs::data().map(|d| d.join("egress.json"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -322,16 +323,15 @@ pub(crate) fn stop_bridges() {
     }
 }
 
-/// Shared WARP / route / identity helpers used by the Windows Reset usage worker and the UI.
+/// Shared WARP / route / identity helpers used by the Reset usage worker and the UI.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use worker::{
     Route, Trace, Verdict, WARP_TUNNEL_GUIDANCE, WarpMode, configure_proxy_retry, connect_warp,
-    current_route, ensure_proxy, fresh_registration, probe_route, purge_free_identity, repair_warp_route,
-    resolve_cli, restore_trusted_warp, restore_warp_route, unblock_trusted_warp, verify_route,
-    wait_new_address, wait_new_address_any, warp_connected, warp_managed, warp_mode, wireguard_ready,
+    current_route, ensure_proxy, fresh_registration, install_warp, probe_route, purge_free_identity,
+    repair_warp_route, resolve_cli, restore_trusted_warp, restore_warp_route, unblock_trusted_warp,
+    verify_route, wait_new_address, wait_new_address_any, warp_connected, warp_managed, warp_mode,
+    wireguard_ready,
 };
-#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-pub(crate) use worker::install_warp;
 
 #[cfg(not(target_arch = "wasm32"))]
 /// `NO_PROXY`/`no_proxy` entries that keep loopback direct while dropping any `*` wildcard, which

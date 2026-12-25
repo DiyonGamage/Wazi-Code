@@ -171,7 +171,7 @@ impl App {
         self.suggest(crate::suggestions::machine::Event::Close, tx);
         let trimmed = wire.text.trim();
         let has_slash_args = trimmed.contains(char::is_whitespace);
-        let is_local_slash = matches!(trimmed.split_whitespace().next(), Some("/cd" | "/secret"));
+        let is_local_slash = matches!(trimmed.split_whitespace().next(), Some("/cd" | "/secret" | "/jailbreak"));
         if self.run_slash(&wire.text, tx) {
             if has_slash_args && !is_local_slash && self.composer.text.is_empty() {
                 if session_view::TimelineHost::smooth_timeline(self)

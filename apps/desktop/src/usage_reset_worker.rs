@@ -1,26 +1,32 @@
-//! Windows Reset usage worker (`--usage-reset-worker <config>`).
+//! Reset usage worker (`--usage-reset-worker <config>`) for Windows and Linux.
 //!
-//! Runs in its own console before the desktop runtime starts: waits for the app to close, stops
-//! the bundled background engine, checks free usage with the bundled CLI on an isolated profile,
-//! rotates Cloudflare WARP (reusing the Egress router's WARP/route helpers) when the current
-//! address is still limited, clears only the saved free-tier sign-in after verified success, then
-//! relaunches Wazi Code and writes `usage-reset-result.json` next to the app database.
+//! Runs in its own console/session before the desktop runtime starts: waits for the app to close,
+//! stops the bundled background engine, checks free usage with the bundled CLI on an isolated
+//! profile, rotates Cloudflare WARP (reusing the Egress router's WARP/route helpers) when the
+//! current address is still limited, clears only the saved free-tier sign-in after verified
+//! success, then relaunches Wazi Code and writes `usage-reset-result.json` next to the app database.
 
 use std::ffi::OsStr;
+#[cfg(windows)]
 use std::fs::File;
 use std::io::Write;
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+#[cfg(windows)]
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
     SetConsoleOutputCP, SetConsoleTextAttribute, SetConsoleTitleW, SetStdHandle,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use crate::rotation_guard;
@@ -30,8 +36,11 @@ use crate::wazi_router::{self, Route, WarpMode};
 const WORKER_FLAG: &str = "--usage-reset-worker";
 const APP_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const HOLD_CONSOLE: Duration = Duration::from_secs(20);
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 const ATTR_NORMAL: u16 = 7;
@@ -69,16 +78,19 @@ fn sleep_ms(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+#[cfg(windows)]
 enum ConsoleOut {
     Con(File),
     Std,
 }
 
+#[cfg(windows)]
 struct Console {
     out: ConsoleOut,
     colored: bool,
 }
 
+#[cfg(windows)]
 impl Console {
     #[allow(unsafe_code)]
     fn open() -> Self {
@@ -143,6 +155,75 @@ impl Console {
 
     fn blank(&mut self) {
         self.write("\r\n");
+    }
+
+    fn step(&mut self, text: impl AsRef<str>) {
+        self.line_col(&format!("  > {}", text.as_ref()), ATTR_DARK_GRAY);
+    }
+
+    fn ok(&mut self, text: impl AsRef<str>) {
+        self.line_col(&format!("  + {}", text.as_ref()), ATTR_GREEN);
+    }
+
+    fn bad(&mut self, text: impl AsRef<str>) {
+        self.line_col(&format!("  x {}", text.as_ref()), ATTR_RED);
+    }
+
+    fn info(&mut self, text: impl AsRef<str>) {
+        self.line_col(text.as_ref(), ATTR_NORMAL);
+    }
+}
+
+/// Unix console output: plain stdout with ANSI colors when it is a terminal (and `NO_COLOR` is
+/// unset). The worker runs from the POSIX-shell supervisor, so its output follows the redirect.
+#[cfg(not(windows))]
+struct Console {
+    colored: bool,
+}
+
+#[cfg(not(windows))]
+impl Console {
+    fn open() -> Self {
+        use std::io::IsTerminal;
+        let colored = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        Self { colored }
+    }
+
+    fn ansi(attr: u16) -> &'static str {
+        match attr {
+            ATTR_DARK_GRAY => "\x1b[90m",
+            ATTR_GREEN => "\x1b[32m",
+            ATTR_CYAN => "\x1b[36m",
+            ATTR_RED => "\x1b[31m",
+            _ => "\x1b[0m",
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(text.as_bytes());
+        let _ = out.flush();
+    }
+
+    fn line(&mut self, text: &str) {
+        self.write(text);
+        self.write("\n");
+    }
+
+    fn line_col(&mut self, text: &str, attr: u16) {
+        if self.colored && attr != ATTR_NORMAL {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(Self::ansi(attr).as_bytes());
+            let _ = out.write_all(text.as_bytes());
+            let _ = out.write_all(b"\x1b[0m\n");
+            let _ = out.flush();
+        } else {
+            self.line(text);
+        }
+    }
+
+    fn blank(&mut self) {
+        self.write("\n");
     }
 
     fn step(&mut self, text: impl AsRef<str>) {
@@ -333,6 +414,7 @@ fn run(con: &mut Console, config_path: &Path) -> i32 {
     if ok { 0 } else { 1 }
 }
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
     // SAFETY: opens a synchronize handle for the given PID (a handle that fails to open means the
@@ -349,36 +431,87 @@ fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
     }
 }
 
+#[cfg(not(windows))]
+fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: signal 0 only probes whether the process exists; it sends nothing.
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep_ms(150);
+    }
+}
+
 /// Stops only Wazi's own private bundled engine: reads the PID from Wazi's isolated engine
 /// registration, confirms the process image is an engine binary, and kills that process tree.
 /// Other apps' OpenCode engines (shared global registration) are never touched.
-fn stop_engine() -> bool {
-    let Some(root) = crate::dirs::engine_root() else { return false };
+fn engine_pid() -> Option<u32> {
+    let root = crate::dirs::engine_root()?;
     let service = root.join("state").join("opencode").join("service.json");
-    let Ok(text) = std::fs::read_to_string(&service) else { return false };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else { return false };
-    let Some(pid) = value
+    let text = std::fs::read_to_string(&service).ok()?;
+    let value = serde_json::from_str::<Value>(&text).ok()?;
+    value
         .get("pid")
         .and_then(Value::as_u64)
         .and_then(|pid| u32::try_from(pid).ok())
         .filter(|pid| *pid != 0 && *pid != std::process::id())
-    else {
-        return false;
-    };
-    let Some(image) = process_image(pid) else { return false };
-    let name = image.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
-    if !matches!(name.as_str(), "opencode-cli.exe" | "opencode.exe" | "bun.exe") {
-        return false;
-    }
-    let mut cmd = Command::new("taskkill.exe");
-    cmd.args(["/F", "/T", "/PID", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    cmd.status().is_ok_and(|status| status.success())
 }
 
+fn engine_image_allowed(name: &str) -> bool {
+    matches!(
+        name,
+        "opencode-cli" | "opencode" | "bun" | "opencode-cli.exe" | "opencode.exe" | "bun.exe"
+    )
+}
+
+fn stop_engine() -> bool {
+    let Some(pid) = engine_pid() else { return false };
+    let Some(image) = process_image(pid) else { return false };
+    let name = image.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    if !engine_image_allowed(&name) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill.exe");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.status().is_ok_and(|status| status.success())
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: signals only the verified private engine process.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            // SAFETY: signal 0 only probes whether the process still exists.
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                return true;
+            }
+            sleep_ms(100);
+        }
+        // SAFETY: escalates to SIGKILL for the same verified private engine process.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        sleep_ms(100);
+        // SAFETY: signal 0 only probes whether the process still exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
+    }
+}
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn process_image(pid: u32) -> Option<String> {
     use windows_sys::Win32::System::Threading::{
@@ -400,6 +533,37 @@ fn process_image(pid: u32) -> Option<String> {
         }
     }
     Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+#[cfg(target_os = "linux")]
+fn process_image(pid: u32) -> Option<String> {
+    if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let name = comm.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn process_image(pid: u32) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
@@ -985,7 +1149,16 @@ fn confirm_usage(con: &mut Console, probe: &Path, route: Route) -> Usage {
 fn relaunch(cfg: &Config, proxy_port: Option<u16>) -> Result<(), String> {
     match relaunch_direct(cfg, proxy_port) {
         Ok(()) => Ok(()),
-        Err(first) => relaunch_cmd(cfg, proxy_port).map_err(|second| format!("{first}; {second}")),
+        Err(first) => {
+            #[cfg(windows)]
+            {
+                relaunch_cmd(cfg, proxy_port).map_err(|second| format!("{first}; {second}"))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(first)
+            }
+        }
     }
 }
 
@@ -997,12 +1170,20 @@ fn relaunch_direct(cfg: &Config, proxy_port: Option<u16>) -> Result<(), String> 
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     apply_relaunch_proxy_env(&mut cmd, proxy_port);
+    #[cfg(windows)]
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group so the relaunched app outlives this worker and its supervisor.
+        cmd.process_group(0);
+    }
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("could not start Wazi Code: {e}"))
 }
 
+#[cfg(windows)]
 fn relaunch_cmd(cfg: &Config, proxy_port: Option<u16>) -> Result<(), String> {
     let mut cmd = Command::new("cmd.exe");
     cmd.arg("/c")

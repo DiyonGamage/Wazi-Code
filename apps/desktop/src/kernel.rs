@@ -261,6 +261,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::session_menu::SessionMenuFeature);
     b.with_feature(&crate::settings::SettingsFeature);
     b.with_feature(&crate::wazi::Library);
+    b.with_feature(&crate::jailbreak::JailbreakFeature);
     #[cfg(not(target_arch = "wasm32"))]
     b.with_feature(&crate::usage_reset::UsageResetFeature);
     #[cfg(not(target_arch = "wasm32"))]

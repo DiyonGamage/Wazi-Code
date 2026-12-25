@@ -6,11 +6,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use super::{Backend, Job, Msg, Outcome, Prefs, ProxySpec, Report, load_prefs};
+use super::{Backend, Job, Msg, Outcome, Prefs, ProxySpec, Report};
 use crate::rotation_guard;
 use crate::usage_probe::{self, Usage};
 
+#[cfg(windows)]
 const GA_URL: &str = "https://downloads.cloudflareclient.com/v1/download/windows/ga";
+#[cfg(windows)]
 const MSI_NAME: &str = "wazi-cloudflare-warp.msi";
 const TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 /// Longest single transport may take during one route probe round.
@@ -19,7 +21,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Shown when WARP is connected at the service level but its tunnel is not carrying traffic.
-pub(crate) const WARP_TUNNEL_GUIDANCE: &str = "WARP can report Connected while its tunnel is stuck (HTTP 502) or its local proxy port is taken by another program. Repair WARP restarts the CloudflareWARP service, reapplies Proxy mode, reconnects and verifies a real WARP trace. If it still fails, toggle WARP off and on, check your firewall or VPN, or switch networks (for example a phone hotspot).";
+pub(crate) const WARP_TUNNEL_GUIDANCE: &str = "WARP can report Connected while its tunnel is stuck (HTTP 502) or its local proxy port is taken by another program. Repair WARP restarts the Cloudflare WARP service, reapplies Proxy mode, reconnects and verifies a real WARP trace. If it still fails, toggle WARP off and on, check your firewall or VPN, or switch networks (for example a phone hotspot).";
 
 pub(super) fn run_job(job: Job, prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
     match job {
@@ -593,6 +595,7 @@ fn is_warp_owner(name: &str) -> bool {
 }
 
 /// Parses `netstat -ano` output and returns the PID of the process listening on TCP `port`.
+#[cfg(any(windows, test))]
 fn listening_pid(netstat: &str, port: u16) -> Option<u32> {
     let suffix = format!(":{port}");
     for line in netstat.lines() {
@@ -627,12 +630,61 @@ fn process_name(pid: u32) -> String {
     String::new()
 }
 
-#[cfg(not(windows))]
-fn process_name(_pid: u32) -> String {
-    String::new()
+#[cfg(target_os = "linux")]
+fn process_name(pid: u32) -> String {
+    if let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        let name = name.trim();
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+    }
+    let (_, out, _) = run_full("ps", &["-o", "comm=", "-p", &pid.to_string()]);
+    out.lines().next().unwrap_or("").trim().to_owned()
 }
 
-/// Identifies the process listening on loopback TCP `port` (Windows `netstat -ano`).
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn process_name(pid: u32) -> String {
+    let (_, out, _) = run_full("ps", &["-o", "comm=", "-p", &pid.to_string()]);
+    out.lines().next().unwrap_or("").trim().to_owned()
+}
+
+/// Extracts the first PID from an `ss -ltnp` process column such as
+/// `users:(("warp-svc",pid=1234,fd=8))`.
+#[cfg(any(test, target_os = "linux"))]
+fn pid_from_ss_users(users: &str) -> Option<u32> {
+    let start = users.find("pid=")? + 4;
+    let digits: String = users[start..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Parses `ss -ltnp` output and returns the PID of the process listening on TCP `port`.
+#[cfg(any(test, target_os = "linux"))]
+fn listening_pid_ss(ss: &str, port: u16) -> Option<u32> {
+    let suffix = format!(":{port}");
+    for line in ss.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(state) = cols.next() else { continue };
+        // The header row has non-numeric queue columns; only listening sockets count.
+        if !state.eq_ignore_ascii_case("LISTEN") {
+            continue;
+        }
+        let Some(_recv) = cols.next() else { continue };
+        let Some(_send) = cols.next() else { continue };
+        let Some(local) = cols.next() else { continue };
+        if !local.ends_with(&suffix) {
+            continue;
+        }
+        if let Some(users) = cols.find(|col| col.starts_with("users:"))
+            && let Some(pid) = pid_from_ss_users(users)
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// Identifies the process listening on loopback TCP `port` (Windows `netstat -ano`, Linux
+/// `ss -ltnp` with an `lsof` fallback).
 fn port_owner(port: u16) -> String {
     #[cfg(windows)]
     {
@@ -645,6 +697,27 @@ fn port_owner(port: u16) -> String {
             return format!("{name} (PID {pid})");
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        let (_, out, _) = run_full("ss", &["-ltnp"]);
+        if let Some(pid) = listening_pid_ss(&out, port) {
+            let name = process_name(pid);
+            if name.is_empty() {
+                return format!("PID {pid}");
+            }
+            return format!("{name} (PID {pid})");
+        }
+        let port_s = port.to_string();
+        let (_, out, _) = run_full("lsof", &["-nP", &format!("-iTCP:{port_s}"), "-sTCP:LISTEN", "-t"]);
+        if let Some(pid) = out.lines().find_map(|line| line.trim().parse::<u32>().ok()) {
+            let name = process_name(pid);
+            if name.is_empty() {
+                return format!("PID {pid}");
+            }
+            return format!("{name} (PID {pid})");
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
     let _ = port;
     String::new()
 }
@@ -890,36 +963,63 @@ pub(crate) fn restore_warp_route(cli: &Path, fallback_port: u16) -> Result<u16, 
     ))
 }
 
-/// Restarts the Cloudflare WARP service (elevated on Windows), waits for the daemon and then
+/// Restarts the Cloudflare WARP service (elevated where needed), waits for the daemon and then
 /// restores and verifies the local proxy route.
 pub(crate) fn repair_warp_route(cli: &Path, fallback_port: u16) -> Result<u16, String> {
-    #[cfg(windows)]
-    {
-        restart_warp_service()?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if warp_json(cli, &["settings"]).is_some() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(
-                    "The Cloudflare WARP service did not respond within 30 seconds after the restart.".into(),
-                );
-            }
-            sleep_ms(800);
+    restart_warp_service()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if warp_json(cli, &["settings"]).is_some() {
+            break;
         }
-        sleep_ms(1_500);
-        restore_warp_route(cli, fallback_port)
-            .map_err(|err| format!("The Cloudflare WARP service restarted, but the tunnel still is not healthy: {err}"))
+        if Instant::now() >= deadline {
+            return Err(
+                "The Cloudflare WARP service did not respond within 30 seconds after the restart.".into(),
+            );
+        }
+        sleep_ms(800);
     }
-    #[cfg(not(windows))]
+    sleep_ms(1_500);
+    restore_warp_route(cli, fallback_port)
+        .map_err(|err| format!("The Cloudflare WARP service restarted, but the tunnel still is not healthy: {err}"))
+}
+
+#[cfg(target_os = "linux")]
+fn restart_warp_service() -> Result<(), String> {
+    let (code, out, err) = run_elevated_output("systemctl", &["restart", "warp-svc"])?;
+    if code == Some(0) {
+        return Ok(());
+    }
+    // Only fall back to `service` when systemd is missing or does not know the unit.
+    let text = format!("{out}{err}").to_ascii_lowercase();
+    if code == Some(127)
+        || text.contains("not found")
+        || text.contains("not-found")
+        || text.contains("no such file")
+        || text.contains("does not exist")
     {
-        restore_warp_route(cli, fallback_port).map_err(|err| {
-            format!(
-                "Automatic WARP service restart is available on Windows only. Reconnect Cloudflare WARP manually and try again: {err}"
-            )
-        })
+        let (code, out, err) = run_elevated_output("service", &["warp-svc", "restart"])?;
+        if code == Some(0) {
+            return Ok(());
+        }
+        return Err(format!("restarting warp-svc failed ({})", command_failure(&out, &err)));
     }
+    Err(format!("restarting warp-svc failed ({})", command_failure(&out, &err)))
+}
+
+#[cfg(not(windows))]
+fn command_failure(out: &str, err: &str) -> String {
+    let detail = format!("{}{}", out.trim(), err.trim());
+    if detail.is_empty() {
+        "the command was cancelled or failed".to_owned()
+    } else {
+        brief(&detail)
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn restart_warp_service() -> Result<(), String> {
+    Err("Automatic WARP service restart is available on Linux and Windows only. Restart Cloudflare WARP manually and try again.".into())
 }
 
 #[cfg(windows)]
@@ -1618,6 +1718,66 @@ fn run_elevated(exe: &Path, arg_line: &str) -> Result<(), String> {
     }
 }
 
+/// Runs `program` as root on Unix: directly when already root, otherwise through polkit
+/// (`pkexec`) or non-interactive `sudo -n`. Returns the exit code and captured output.
+#[cfg(not(windows))]
+fn run_elevated_output(program: &str, args: &[&str]) -> Result<(Option<i32>, String, String), String> {
+    if is_root() {
+        return Ok(run_full(program, args));
+    }
+    if let Some(pkexec) = unix_tool_path("pkexec") {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push(program);
+        full.extend_from_slice(args);
+        return Ok(run_full(&pkexec.to_string_lossy(), &full));
+    }
+    if let Some(sudo) = unix_tool_path("sudo") {
+        let mut full = Vec::with_capacity(args.len() + 2);
+        full.push("-n");
+        full.push(program);
+        full.extend_from_slice(args);
+        return Ok(run_full(&sudo.to_string_lossy(), &full));
+    }
+    Err(format!(
+        "administrator rights are needed to run `{program}`, but neither pkexec nor sudo was found"
+    ))
+}
+
+/// Runs a command elevated on Unix, turning a failed or cancelled prompt into a readable error.
+#[cfg(not(windows))]
+fn run_elevated(program: &str, args: &[&str]) -> Result<(), String> {
+    let (code, out, err) = run_elevated_output(program, args)?;
+    if code == Some(0) {
+        return Ok(());
+    }
+    Err(command_failure(&out, &err))
+}
+
+#[cfg(not(windows))]
+fn is_root() -> bool {
+    run_full("id", &["-u"]).1.trim() == "0"
+}
+
+/// Resolves an executable on Unix through `PATH` and the usual system directories.
+#[cfg(not(windows))]
+fn unix_tool_path(name: &str) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    for dir in ["/usr/bin", "/usr/local/bin", "/usr/sbin", "/usr/local/sbin", "/bin", "/sbin"] {
+        let path = PathBuf::from(dir).join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 pub(crate) fn wait_new_address_any(route: Route, before: &str, budget: Duration) -> Result<Trace, String> {
     let mut last_route;
     let deadline = Instant::now() + budget;
@@ -1702,25 +1862,24 @@ fn wg_exe() -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn wireguard_exe() -> Option<PathBuf> {
-    None
+    unix_tool_path("wg-quick")
 }
 
 #[cfg(not(windows))]
 fn wg_exe() -> Option<PathBuf> {
-    None
+    unix_tool_path("wg")
 }
 
 fn wg_tunnel_active(tunnel: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    if Path::new("/sys/class/net").join(tunnel).exists() {
+        return true;
+    }
     let Some(wg) = wg_exe() else { return false };
     run(&wg.to_string_lossy(), &["show", tunnel, "latest-handshakes"]).0
 }
 
-fn wg_handshake_recent(tunnel: &str) -> bool {
-    let Some(wg) = wg_exe() else { return false };
-    let (ok, out) = run(&wg.to_string_lossy(), &["show", tunnel, "latest-handshakes"]);
-    if !ok {
-        return false;
-    }
+fn handshake_fresh(out: &str) -> bool {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1734,6 +1893,49 @@ fn wg_handshake_recent(tunnel: &str) -> bool {
         }
     }
     false
+}
+
+fn wg_handshake_recent(tunnel: &str) -> bool {
+    let Some(wg) = wg_exe() else { return false };
+    let (ok, out) = run(&wg.to_string_lossy(), &["show", tunnel, "latest-handshakes"]);
+    ok && handshake_fresh(&out)
+}
+
+/// Non-elevated readiness for status displays: on Linux a running interface is visible in sysfs
+/// even when `wg show` needs root, so a healthy tunnel is not reported as missing a handshake.
+fn wg_status_verified(tunnel: &str) -> bool {
+    if wg_handshake_recent(tunnel) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/sys/class/net").join(tunnel).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Like [`wg_handshake_recent`], but on Unix reuses the still-cached elevation from `wg-quick`
+/// when reading the WireGuard device directly needs `CAP_NET_ADMIN` (root).
+fn wg_handshake_recent_elevated(tunnel: &str) -> bool {
+    if wg_handshake_recent(tunnel) {
+        return true;
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(wg) = wg_exe() else { return false };
+        match run_elevated_output(&wg.to_string_lossy(), &["show", tunnel, "latest-handshakes"]) {
+            Ok((Some(0), out, _)) => handshake_fresh(&out),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = tunnel;
+        false
+    }
 }
 
 fn wg_config_summary(prefs: &Prefs) -> Result<wazi_egress::wireguard::ConfigSummary, String> {
@@ -1769,20 +1971,39 @@ fn wireguard_deactivate(tunnel: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn wireguard_activate(_conf: &Path, _tunnel: &str) -> Result<(), String> {
-    Err("WireGuard routing is Windows-only in this build.".into())
+fn wireguard_activate(conf: &Path, _tunnel: &str) -> Result<(), String> {
+    let exe = wireguard_exe().ok_or_else(|| {
+        "WireGuard tools are not installed (wg-quick was not found). Install the wireguard-tools package first."
+            .to_owned()
+    })?;
+    let exe_s = exe.to_string_lossy().into_owned();
+    let conf_s = conf.to_string_lossy().into_owned();
+    run_elevated(&exe_s, &["up", &conf_s])
+        .map_err(|err| format!("WireGuard tunnel could not be started: {err}"))
 }
 
 #[cfg(not(windows))]
-fn wireguard_deactivate(_tunnel: &str) -> Result<(), String> {
-    Err("WireGuard routing is Windows-only in this build.".into())
+fn wireguard_deactivate(tunnel: &str) -> Result<(), String> {
+    let ip_remove = || -> Result<(), String> {
+        let ip = unix_tool_path("ip")
+            .ok_or_else(|| "the ip command was not found".to_owned())?;
+        run_elevated(&ip.to_string_lossy(), &["link", "delete", "dev", tunnel])
+    };
+    let Some(exe) = wireguard_exe() else {
+        return ip_remove().map_err(|err| format!("WireGuard tunnel could not be removed: {err}"));
+    };
+    match run_elevated(&exe.to_string_lossy(), &["down", tunnel]) {
+        Ok(()) => Ok(()),
+        Err(first) => ip_remove().map_err(|second| {
+            format!("WireGuard tunnel could not be removed: {first}; fallback failed: {second}")
+        }),
+    }
 }
 
-#[cfg(windows)]
 fn wait_wg_ready(tunnel: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if wg_tunnel_active(tunnel) && wg_handshake_recent(tunnel) {
+        if wg_tunnel_active(tunnel) && wg_handshake_recent_elevated(tunnel) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -1790,11 +2011,6 @@ fn wait_wg_ready(tunnel: &str, timeout: Duration) -> bool {
         }
         sleep_ms(600);
     }
-}
-
-#[cfg(not(windows))]
-fn wait_wg_ready(_tunnel: &str, _timeout: Duration) -> bool {
-    false
 }
 
 fn proxy_report(prefs: &Prefs) -> Report {
@@ -1886,14 +2102,14 @@ fn wireguard_report(prefs: &Prefs) -> Report {
     };
     report.mode = format!("WireGuard · {tunnel}");
     if wireguard_exe().is_none() || wg_exe().is_none() {
-        report.detail = "WireGuard for Windows is not installed. Install it from wireguard.com first.".into();
+        report.detail = "WireGuard tools are not installed. Install WireGuard (wireguard-tools) first.".into();
         return report;
     }
     if !wg_tunnel_active(&tunnel) {
         report.detail = format!("WireGuard tunnel '{tunnel}' is not running. Turn Routing on to start it.");
         return report;
     }
-    if !wg_handshake_recent(&tunnel) {
+    if !wg_status_verified(&tunnel) {
         report.detail = format!("WireGuard tunnel '{tunnel}' has no recent handshake.");
         return report;
     }
@@ -2223,7 +2439,7 @@ fn wireguard_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
     }
     report.mode = format!("WireGuard · {tunnel}");
     if wireguard_exe().is_none() || wg_exe().is_none() {
-        report.detail = "WireGuard for Windows is not installed. Install it from wireguard.com first.".into();
+        report.detail = "WireGuard tools are not installed. Install WireGuard (wireguard-tools) first.".into();
         return fail_outcome(format!("Routing was not turned on. {}", report.detail), Some(report));
     }
     let preexisting = wg_tunnel_active(&tunnel);
@@ -2238,7 +2454,7 @@ fn wireguard_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
     };
     let mut started = preexisting;
     if !preexisting {
-        step_text(step, format!("Starting WireGuard tunnel '{tunnel}' — approve the Windows prompt…"));
+        step_text(step, format!("Starting WireGuard tunnel '{tunnel}' — approve the administrator prompt…"));
         let conf = PathBuf::from(prefs.wg_config.trim());
         if let Err(err) = wireguard_activate(&conf, &tunnel) {
             report.detail = sentence(&err);
@@ -2270,7 +2486,7 @@ fn wireguard_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
         }
     } else {
         step_text(step, format!("WireGuard tunnel '{tunnel}' is already running — checking its handshake…"));
-        if !wg_handshake_recent(&tunnel) {
+        if !wg_handshake_recent_elevated(&tunnel) {
             report.detail = format!("WireGuard tunnel '{tunnel}' has no recent handshake.");
             return Outcome {
                 ok: false,
@@ -2344,12 +2560,12 @@ pub(crate) fn wireguard_ready(prefs: &Prefs) -> Result<String, String> {
         prefs.wg_tunnel.trim().to_owned()
     };
     if wireguard_exe().is_none() || wg_exe().is_none() {
-        return Err("WireGuard for Windows is not installed.".into());
+        return Err("WireGuard tools are not installed (install wireguard-tools).".into());
     }
     if !wg_tunnel_active(&tunnel) {
         return Err(format!("WireGuard tunnel '{tunnel}' is not running."));
     }
-    if !wg_handshake_recent(&tunnel) {
+    if !wg_handshake_recent_elevated(&tunnel) {
         return Err(format!("WireGuard tunnel '{tunnel}' has no recent handshake."));
     }
     Ok(tunnel)
@@ -2411,7 +2627,7 @@ fn job_deactivate(
     }
     let removed_tunnel = wireguard.filter(|tunnel| !tunnel.trim().is_empty());
     if let Some(tunnel) = removed_tunnel.as_deref() {
-        step_text(step, format!("Removing WireGuard tunnel '{tunnel}' — approve the Windows prompt…"));
+        step_text(step, format!("Removing WireGuard tunnel '{tunnel}' — approve the administrator prompt…"));
         match wireguard_deactivate(tunnel) {
             Ok(()) => notes.push(format!("WireGuard tunnel '{tunnel}' removed.")),
             Err(err) => failures.push(err),
@@ -2486,7 +2702,7 @@ pub(crate) fn egress_alive(prefs: &Prefs) -> bool {
             } else {
                 prefs.wg_tunnel.trim().to_owned()
             };
-            wg_tunnel_active(&tunnel) && wg_handshake_recent(&tunnel)
+            wg_tunnel_active(&tunnel) && wg_status_verified(&tunnel)
         }
     }
 }
@@ -2540,7 +2756,20 @@ pub(crate) fn install_warp(step: &mut dyn FnMut(&str)) -> Result<PathBuf, String
     })
 }
 
-#[cfg(windows)]
+/// On Linux and macOS Cloudflare WARP is installed with the system package manager, so this
+/// returns distro-specific guidance instead of downloading anything.
+#[cfg(not(windows))]
+pub(crate) fn install_warp(_step: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    Err(
+        "Install Cloudflare WARP with your system package manager, then press Refresh or Install again. \
+         Arch Linux: install `cloudflare-warp-bin` from the AUR (for example `yay -S cloudflare-warp-bin`) or Cloudflare's `cloudflare-warp` package, then run `sudo systemctl enable --now warp-svc`. \
+         Debian/Ubuntu: add Cloudflare's repository from https://pkg.cloudflare.com/ and install `cloudflare-warp`. \
+         Fedora: install `cloudflare-warp` from Cloudflare's repository. \
+         On a fresh install, register once with `warp-cli registration new`."
+            .into(),
+    )
+}
+
 fn finish_install(cli: &Path, port: u16, trusted: u8, verb: &str, step: &dyn Fn(Msg)) -> Outcome {
     step_text(step, "Checking the tunnel through Cloudflare WARP…");
     let verdict = verify_route(Route::Proxy(port), Duration::from_secs(16), PROBE_TIMEOUT);
@@ -2580,7 +2809,6 @@ fn finish_install(cli: &Path, port: u16, trusted: u8, verb: &str, step: &dyn Fn(
     }
 }
 
-#[cfg(windows)]
 fn job_install(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
     if prefs.backend != Backend::Warp {
         return fail_outcome(
@@ -2650,23 +2878,38 @@ fn job_install(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
     }
 }
 
-#[cfg(not(windows))]
-fn job_install(prefs: Prefs, _step: &dyn Fn(Msg)) -> Outcome {
-    Outcome {
-        ok: false,
-        summary: "One-click WARP install is Windows-only. Install Cloudflare WARP manually, then use Refresh."
-            .into(),
-        report: Some(collect_report(resolve_cli().as_deref(), prefs.port)),
-        restart_engine: false,
-        enable_routing: false,
-        trusted_changed: 0,
-        wireguard: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{brief, is_warp_owner, listening_pid, parse_trace, sentence, trace_ok};
+    use super::{
+        brief, handshake_fresh, is_warp_owner, listening_pid, listening_pid_ss, parse_trace, sentence,
+        trace_ok,
+    };
+
+    #[test]
+    fn detects_port_owner_from_ss_output() {
+        let sample = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n\
+LISTEN 0      4096   127.0.0.1:40000    0.0.0.0:*         users:((\"warp-svc\",pid=4321,fd=8))\n\
+LISTEN 0      128    127.0.0.1:40001    0.0.0.0:*         users:((\"nginx\",pid=9999,fd=6))\n\
+ESTAB  0      0      127.0.0.1:40000    127.0.0.1:52344   users:((\"curl\",pid=555,fd=3))\n";
+        assert_eq!(listening_pid_ss(sample, 40000), Some(4321));
+        assert_eq!(listening_pid_ss(sample, 40001), Some(9999));
+        assert_eq!(listening_pid_ss(sample, 40002), None);
+        assert_eq!(listening_pid_ss("LISTEN 0 4096 127.0.0.1:40000 0.0.0.0:*\n", 40000), None);
+    }
+
+    #[test]
+    fn matches_recent_wireguard_handshakes() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let fresh = format!("pubkey\t\t{now}\n");
+        let stale = format!("pubkey\t\t{}\n", now.saturating_sub(600));
+        assert!(handshake_fresh(&fresh));
+        assert!(!handshake_fresh(&stale));
+        assert!(!handshake_fresh("pubkey\t\t0\n"));
+        assert!(!handshake_fresh(""));
+    }
 
     #[test]
     fn detects_port_owner_from_netstat() {

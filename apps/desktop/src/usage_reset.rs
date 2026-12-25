@@ -308,14 +308,18 @@ pub(crate) fn arm_continue(s: &mut App, session: &str, delay_ms: i64) {
 }
 
 fn spawn(s: &App) -> Result<(), String> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = s;
-        Err("Reset usage is available on Windows only.".to_owned())
-    }
     #[cfg(target_os = "windows")]
     {
         spawn_windows(s)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        spawn_linux(s)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = s;
+        Err("Reset usage is available on Windows and Linux only.".to_owned())
     }
 }
 
@@ -404,6 +408,120 @@ fn spawn_windows(s: &App) -> Result<(), String> {
             Err(format!("Could not open the reset console: {e}"))
         }
     }
+}
+
+/// Linux Reset usage launch: writes the same markers and worker config as Windows, then starts
+/// the POSIX-shell supervisor in its own session so it survives this app quitting.
+#[cfg(target_os = "linux")]
+fn spawn_linux(s: &App) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let data = crate::dirs::data().ok_or_else(|| "The Wazi Code data folder is not available.".to_owned())?;
+    std::fs::create_dir_all(&data).map_err(|e| format!("Could not prepare the reset markers: {e}"))?;
+    let pending_path = data.join(PENDING_FILE);
+    let result_path = data.join(RESULT_FILE);
+    let continue_path = data.join(CONTINUE_FILE);
+
+    let session = match &*s.route {
+        Route::Session { id, .. } => Some(id.clone()),
+        _ => None,
+    };
+    let pending = json!({ "startedAt": *s.now_ms, "session": session });
+    std::fs::write(&pending_path, pending.to_string()).map_err(|e| format!("Could not write the reset marker: {e}"))?;
+    let _ = std::fs::remove_file(&result_path);
+    let _ = std::fs::remove_file(&continue_path);
+
+    let exe = std::env::current_exe().map_err(|e| format!("Could not locate Wazi Code: {e}"))?;
+    let cwd = std::env::current_dir().map_err(|e| format!("Could not locate the working directory: {e}"))?;
+    let restart_args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let probe = crate::servers::sidecar::probe_binary();
+    let warp_cli = std::env::var("WARP_CLI").unwrap_or_default();
+    let config = json!({
+        "appPid": std::process::id(),
+        "probeCli": probe.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        "restartExe": exe.to_string_lossy().into_owned(),
+        "restartArgs": restart_args,
+        "restartCwd": cwd.to_string_lossy().into_owned(),
+        "resultPath": result_path.to_string_lossy().into_owned(),
+        "warpCli": warp_cli,
+    });
+    let config_path = std::env::temp_dir().join(format!("wazi-usage-reset-{}.json", std::process::id()));
+    let script_path = std::env::temp_dir().join(format!("wazi-usage-reset-{}.sh", std::process::id()));
+    if let Err(e) = std::fs::write(&config_path, config.to_string()) {
+        let _ = std::fs::remove_file(&pending_path);
+        return Err(format!("Could not write the reset configuration: {e}"));
+    }
+
+    let script = supervisor_script_linux(&exe, &config_path, &result_path, &cwd, &restart_args);
+    if let Err(e) = std::fs::write(&script_path, script) {
+        let _ = std::fs::remove_file(&pending_path);
+        let _ = std::fs::remove_file(&config_path);
+        return Err(format!("Could not write the reset supervisor: {e}"));
+    }
+
+    let mut cmd = Command::new("sh");
+    cmd.arg(&script_path).current_dir(&cwd);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // Own process group so the supervisor and the worker survive this app exiting.
+    cmd.process_group(0);
+    match cmd.spawn() {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&pending_path);
+            let _ = std::fs::remove_file(&config_path);
+            let _ = std::fs::remove_file(&script_path);
+            Err(format!("Could not open the reset console: {e}"))
+        }
+    }
+}
+
+/// POSIX-shell supervisor around the Rust worker: if the worker dies before writing a result,
+/// record a failure and reopen Wazi Code so the app is never left closed.
+#[cfg(target_os = "linux")]
+fn supervisor_script_linux(
+    exe: &Path,
+    config: &Path,
+    result: &Path,
+    cwd: &Path,
+    restart_args: &[String],
+) -> String {
+    let exe = sh_quote(&exe.to_string_lossy());
+    let config = sh_quote(&config.to_string_lossy());
+    let result = sh_quote(&result.to_string_lossy());
+    let cwd = sh_quote(&cwd.to_string_lossy());
+    let args: String = restart_args.iter().map(|arg| format!(" {}", sh_quote(arg))).collect();
+    format!(
+        r#"#!/bin/sh
+EXE={exe}
+CFG={config}
+RESULT={result}
+CWD={cwd}
+"$EXE" --usage-reset-worker "$CFG"
+if [ ! -f "$RESULT" ]; then
+  printf '{{"ok":false,"message":"The reset worker stopped before reporting a result.","finishedAt":%s000}}' "$(date +%s)" > "$RESULT"
+  (cd "$CWD" && nohup "$EXE"{args} >/dev/null 2>&1 &)
+  printf '\n  x The reset worker stopped unexpectedly. Wazi Code was reopened.\n'
+  sleep 15
+fi
+rm -f "$0"
+"#
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn sh_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// The tiny console supervisor around the Rust worker. If the worker ever dies before writing a
@@ -720,7 +838,7 @@ fn poll_markers(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
 /// Whether the configured Egress backend can be rotated automatically from the free-limit panel.
 /// WARP with the in-app auto-rotate enabled is handled inside the Egress router instead; an
 /// organization-managed WARP registration is refused by the worker, so never restart for it.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn auto_backend_ok() -> bool {
     let prefs = crate::wazi_router::load_prefs();
     match prefs.backend {
@@ -730,12 +848,12 @@ fn auto_backend_ok() -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn auto_backend_ok() -> bool {
     false
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn warp_auto_allowed() -> bool {
     static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ALLOWED.get_or_init(|| {
@@ -824,5 +942,18 @@ impl Feature<App> for UsageResetFeature {
         builder
             .schedule(crate::tick::stage::INGEST_HYDRATE, "usage_reset.poll", poll)
             .after("free_limit.poll");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::sh_quote;
+
+    #[test]
+    fn quotes_shell_words() {
+        assert_eq!(sh_quote("plain"), "'plain'");
+        assert_eq!(sh_quote("with space"), "'with space'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(sh_quote(""), "''");
     }
 }

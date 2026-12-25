@@ -683,7 +683,7 @@ fn backend_hint(backend: Backend) -> &'static str {
         Backend::Warp => "Routes the engine through Cloudflare WARP's local proxy. WARP's service status is checked separately from tunnel health: a real WARP trace must pass through 127.0.0.1. Auto-rotate gets a fresh address when free usage is limited; every new address is verified before Wazi switches to it. If WARP is stuck, use Repair WARP.",
         Backend::Proxy => "Send the engine through your own HTTP(S) or SOCKS5 proxy. SOCKS5 runs through a local loopback bridge. Credentials stay on this PC and are never shown in diagnostics.",
         Backend::Tor => "Use your system Tor's SOCKS port (default 9050) through a local bridge. Rotation needs Tor's ControlPort (9051) with cookie or password auth; each new exit is verified for free usage before it is kept.",
-        Backend::WireGuard => "Activate a full-tunnel WireGuard .conf with the system WireGuard for Windows app; the engine then goes direct through that system tunnel. This backend is not rotated automatically.",
+        Backend::WireGuard => "Activate a full-tunnel WireGuard .conf with the system WireGuard tools (the WireGuard app on Windows, wg-quick on Linux); the engine then goes direct through that system tunnel. This backend is not rotated automatically.",
     }
 }
 
