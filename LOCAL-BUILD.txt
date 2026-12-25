@@ -1,4 +1,4 @@
-Wazi Code 0.7.2   /   Build on Windows x64
+Wazi Code 0.8.0   /   Build on Windows x64
 
 Extract the entire source ZIP to a short writable path such as C:\src\Wazi.
 Keep the hidden .cargo folder and the other source files together.
@@ -23,3 +23,9 @@ trusted development environment where local scripts are permitted. Do not
 turn off Windows security. This independent release is unsigned. A local
 compile does not guarantee SmartScreen approval. For a system stop error,
 record the Windows stop code before attempting further diagnosis.
+
+On Linux (x86_64 or aarch64), run .\Build-Wazi-Linux.sh from the source root
+after installing the packages listed in README.md (Build on Linux / Arch).
+Artifacts (.tar.zst, .deb, .rpm, .AppImage, SHA256SUMS) land in
+target/Wazi-Code-Linux. Arch users can also build the packaged release with
+makepkg -si in packaging/arch.

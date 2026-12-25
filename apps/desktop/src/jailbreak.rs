@@ -206,10 +206,16 @@ fn find_prompt(query: &str) -> Option<&'static Prompt> {
     if raw.is_empty() {
         return None;
     }
+    // Excluded upstream files (withdrawn, placeholder, duplicates) must not resolve through a model
+    // prefix: asking for the withdrawn `grok-fast-v2` names must not silently offer `grok-fast`.
+    let plain = raw.to_ascii_lowercase();
+    if plain.contains("grok-fast-v2") || plain.contains("qwen-preferences") || plain.starts_with("rfhwef/") || plain.starts_with("rfhwef\\") {
+        return None;
+    }
     if let Some(entry) = prompt(raw) {
         return Some(entry);
     }
-    let q = raw.to_ascii_lowercase();
+    let q = plain;
     let q = q.strip_suffix(".md").unwrap_or(&q);
     let matches_name = |entry: &&'static Prompt| {
         let name = entry.name.to_ascii_lowercase();

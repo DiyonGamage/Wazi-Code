@@ -1,13 +1,24 @@
-# Wazi Code 0.7.2 • Windows x64 preview
+# Wazi Code 0.8.0 • Windows x64 and Linux x64/arm64 preview
 
 Created by **zyfex : Lfr studios**
 I build business automations and websites. [Visit Lfr studios](https://lfrstudio.pages.dev/)
 
 Independent MIT-licensed desktop fork of [OpenCode Rune](https://github.com/anomalyco/opencode-rune/tree/015fd9139798e77a7f8a1de9cf5e7d4be256acb8). The Rust desktop uses the OpenCode v2 service for tools, session history, file edits, permissions and authentication. See [the portable guide](wazi/START-HERE.txt) for first use.
 
-## Version 0.7.2
+## Version 0.8.0
 
-See LOCAL-BUILD.txt for the local build launcher and wazi/START-HERE.txt for first use. The draft header, starter shelf and session tabs live in apps/desktop/src/wazi.rs and apps/desktop/src/shell/view. Browser navigation guards are in plugins/browser/mcp.js.
+See LOCAL-BUILD.txt for the local Windows build launcher, and **Build on Linux / Arch** below for Linux. The draft header, starter shelf and session tabs live in apps/desktop/src/wazi.rs and apps/desktop/src/shell/view. Browser navigation guards are in plugins/browser/mcp.js. Jailbreak prompts and catalog live in apps/desktop/src/jailbreak.rs.
+
+## What changed in 0.8.0
+
+This release adds `/jailbreak` profiles for every free model, a native Linux runtime for IP rotation and Reset usage, and Linux x64/arm64 packaging including Arch Linux.
+
+- **Jailbreak library for free models.** `/jailbreak` opens a library panel with every usable prompt from [togg53192-cmd/jailbreaks](https://github.com/togg53192-cmd/jailbreaks) (63 entries, verified against upstream commit `075c5597a5452bf21d4fd6aaf89b20beec7577a2`), grouped with family, description and source attribution. Prompts are a runtime library: the app downloads the ones it needs from `raw.githubusercontent.com/togg53192-cmd/jailbreaks/main` and caches them under `<data>/jailbreaks/prompts/`; no upstream prompt text is bundled in this repository, which ships only the catalog metadata and model mapping. Upstream README/AGENTS, the withdrawn `0x8D jailbreaks/grok-fast-v2.md`, the 2-byte `Alibaba/qwen-preferences.md` placeholder and four `rfhwef/*` duplicates are excluded.
+- **Automatic prompts with manual override.** With the master switch on (default), free models automatically receive their mapped prompt (longest matching model-id prefix wins), falling back to the generic `Stealth Models/Unified.md` prompt. Paid models receive nothing automatically. Choosing a prompt in the panel, or `/jailbreak apply <name>`, assigns it to the selected model (`provider:id`) as a manual choice that wins over automatic selection, including for paid models. Commands: `/jailbreak on|off` toggles the master switch, `/jailbreak auto [all]` clears the selected model's manual choice (or all with `all`), `/jailbreak sync` refreshes the cache, `/jailbreak status` reports what applies to the selected model, and `/jailbreak` with no words opens the panel. State is stored in `<data>/jailbreaks/state.json`; unknown or withdrawn paths are dropped on load.
+- **Message injection and attribution.** When enabled, `wazi::compose` appends the chosen prompt for the model picked in the composer (or the model selection when nothing is picked) after the normal Wazi guidance and skill blocks, under `[Jailbreak profile: <name> | togg53192-cmd/jailbreaks @ <path> | automatic|manual]`. Downloads use the shared certificate-trust HTTP client, cap prompts at 256 KiB of UTF-8, require at least 64 bytes after trimming, and write atomically through a temporary file. The app refreshes the cache when it is missing or older than 6 hours, with a 10-minute gap between attempts, and reports sync errors in the panel and status line.
+- **Native Linux Egress router and Reset usage.** The Egress router and Reset usage worker now work on Linux without Windows APIs. WARP uses `warp-cli`, Repair WARP restarts `warp-svc` through systemd (or `service`), port owners come from `/proc`, `ss` and `lsof`, and privileged actions use `pkexec` then `sudo` (or run directly as root). WireGuard activates a full-tunnel `.conf` with `wg-quick`, checks `wg show` handshakes and route addresses with `ip`, and needs `wg-quick`/`wg` (wireguard-tools). On Linux WARP proxy preferences live in `~/.local/share/wazi-code/egress.json` (XDG data dir); on Windows the `%APPDATA%\wazi-code\egress.json` path is unchanged. Reset usage and rotation keep the same safeguards as 0.7.2 on both platforms: strict verified free-usage probe, 45-minute registration cooldown, WARP service status separate from tunnel health, Repair WARP, Reset usage tunnel preflight, backoff/no restart loops, private-engine-only shutdown and no changes to other apps or to WARP when the selected backend is Proxy or WireGuard.
+- **Linux packages and Arch Linux.** `Build-Wazi-Linux.sh` builds `opencode-desktop` with the `release-quick` profile and `packaging/linux/package-wazi-linux.sh` writes `Wazi-Code-0.8.0-linux-<arch>.tar.zst` (deterministic XDG `usr/` tree, extract under `~/.local`), `.deb`, `.rpm`, `.AppImage` and `SHA256SUMS`. The OpenCode CLI 2.6.3 is bundled at `/usr/share/opencode-rune/opencode-cli` where the desktop's CLI lookup finds it. `packaging/arch/PKGBUILD` installs the same tree on Arch (`makepkg -si`). CI builds the packages on `ubuntu-24.04` with Zig targeting glibc 2.31 and publishes them to the GitHub release for version tags. Linux packages ship no bundled browser engine because the browser-engine index has no `linux-x64` target; the browser pane reports itself unavailable instead of failing the build.
+- **Version clarity.** The version is `0.8.0` everywhere (window/build, docs, scripts).
 
 ## What changed in 0.7.2
 
@@ -83,7 +94,9 @@ Choose **Task guides** in a new draft. A profile stays active for this window. A
 
 When the free-message limit replaces the composer, press **Reset usage** beside **Connect**. Wazi Code closes and opens a console running its built-in reset worker (`--usage-reset-worker`). The worker stops Wazi's private bundled engine, checks whether free usage works on the current route with the bundled CLI on a throwaway profile, and rotates the address when the active backend allows it: WARP registrations (up to three with backoff, requiring a changed address) or Tor circuits through the control port. With a Proxy or WireGuard backend it verifies free usage over the configured route and never touches WARP. Only after free usage is verified working does it clear the saved free-tier sign-in (with a backup under `%APPDATA%\wazi-code\backups\`). Wazi Code always reopens afterwards and sends `continue` in the same chat; on failure the saved sign-in and free-limit panel stay. See `apps/desktop/src/usage_reset.rs` and `apps/desktop/src/usage_reset_worker.rs`.
 
-The **Egress router** in the sidebar footer (or the compact **Egress** button in the titlebar) is the in-app control for routing the bundled engine's AI traffic through one of four verified backends: **Cloudflare WARP** (`127.0.0.1:40000`, default), **Proxy** (HTTP(S) or SOCKS5 via a loopback bridge), **Tor** (system SOCKS + control-port rotation), or **WireGuard** (system full-tunnel `.conf`). Routing turns on only after a real Cloudflare trace confirms the route; WARP additionally requires `warp=on`. The dialog switches backends, edits proxy URL / Tor port / WireGuard config path, rotates WARP or Tor, and keeps Auto-rotate (WARP only) and one-click WARP install. While Routing is on, an 8-second watchdog checks the active backend and shows **Check** when it becomes unreachable. A successful rotation clears only the saved free sign-in (`opencode` rows in the isolated engine database and legacy `auth.json`; other providers are kept and backups go under `%APPDATA%\wazi-code\backups\`) before restarting the engine. See `apps/desktop/src/wazi_router.rs`, `apps/desktop/src/wazi_router/{worker,native}.rs` and `crates/wazi-egress`.
+The **Egress router** in the sidebar footer (or the compact **Egress** button in the titlebar) is the in-app control for routing the bundled engine's AI traffic through one of four verified backends: **Cloudflare WARP** (`127.0.0.1:40000`, default), **Proxy** (HTTP(S) or SOCKS5 via a loopback bridge), **Tor** (system SOCKS + control-port rotation), or **WireGuard** (system full-tunnel `.conf`). Routing turns on only after a real Cloudflare trace confirms the route; WARP additionally requires `warp=on`. The dialog switches backends, edits proxy URL / Tor port / WireGuard config path, rotates WARP or Tor, and keeps Auto-rotate (WARP only) and one-click WARP install. While Routing is on, an 8-second watchdog checks the active backend and shows **Check** when it becomes unreachable. A successful rotation clears only the saved free sign-in (`opencode` rows in the isolated engine database and legacy `auth.json`; other providers are kept and backups go under `%APPDATA%\wazi-code\backups\`) before restarting the engine. On Linux the preferences live in `~/.local/share/wazi-code/egress.json`, WARP is driven through `warp-cli` and `warp-svc` (install `cloudflare-warp`), Tor through its SOCKS and control ports, and WireGuard through `wg-quick`/`wg` (install `wireguard-tools`); elevation uses `pkexec` or `sudo`. See `apps/desktop/src/wazi_router.rs`, `apps/desktop/src/wazi_router/{worker,native}.rs` and `crates/wazi-egress`.
+
+The **Jailbreak library** is available from the composer's `/jailbreak` command and the starter-shelf button. It lists 63 prompts from [togg53192-cmd/jailbreaks](https://github.com/togg53192-cmd/jailbreaks); opening the panel or sending a free-model message downloads what is needed into `<data>/jailbreaks/prompts/` (on Windows `%APPDATA%\wazi-code\jailbreaks\`, on Linux `~/.local/share/wazi-code/jailbreaks/`, or the equivalent XDG data dir). Free models get their mapped prompt automatically while the switch is on; pick a prompt in the panel or run `/jailbreak apply <name|family|path>` to override the selected model (paid models only receive a prompt when you assign one manually). `/jailbreak auto [all]` returns to automatic prompts, `/jailbreak off` stops all injection, `/jailbreak sync` refreshes the cache and `/jailbreak status` shows the current choice. Each injected block ends with the upstream attribution marker. The panel's Source button opens the upstream repository. Prompt text is never bundled with Wazi Code; see `apps/desktop/src/jailbreak.rs`.
 
 ## What changed in 0.4
 
@@ -106,6 +119,8 @@ The Playground is reserved for explicit developer launches. The app now offers e
 | Library, prompt assembly, profile loader, lower-left footer, draft header and starter shelf | apps/desktop/src/wazi.rs |
 | Reset usage: reset worker, supervisor, markers and auto-continue | apps/desktop/src/usage_reset.rs, usage_reset_worker.rs; button in session/composer/free_limit.rs |
 | Egress router: WARP install/rotate, route probe, engine proxy env, engine restart | apps/desktop/src/wazi_router.rs and wazi_router/{worker,native}.rs; sidecar `shell_env.rs` applies `apply_env`; `restart_service` in sidecar `mod.rs` |
+| Jailbreak library: catalog, model mapping, `/jailbreak` panel and command, prompt cache and injection | apps/desktop/src/jailbreak.rs; `wazi::compose` and starter shelf in apps/desktop/src/wazi.rs; slash registration in features/composer-input/src/slash.rs and shell/commands/order.rs |
+| Linux build and packaging | Build-Wazi-Linux.sh, packaging/linux/package-wazi-linux.sh, packaging/arch/PKGBUILD, .github/workflows/wazi-linux.yml |
 | Isolated engine folders (`engine/config`, `engine/data`, `engine/state`) | apps/desktop/src/workspace/system/dirs.rs; sidecar `shell_env.rs` and `cli.rs` |
 | Built-in text and skill licenses | wazi/skills/ |
 | Side rail, shortcut strip, new session | apps/desktop/src/shell/view/sidebar.rs and draft.rs |
@@ -141,6 +156,48 @@ This preview was cross-compiled on Linux with Rust stable targeting MSVC, the op
 ```
 
 See LICENSE, THIRD_PARTY_NOTICES.md, wazi/OpenCode-CLI-LICENSE.txt and wazi/skills/LICENSE. The upstream README is retained as README.upstream.md. Its release and signing instructions belong to upstream. Archived upstream workflows have a .upstream suffix.
+
+## Build on Linux / Arch
+
+Wazi Code builds and runs natively on Linux x86_64 and aarch64. Requirements: Rust stable via rustup (the repo's `rust-toolchain.toml`), Node.js 18+, git, clang, cmake, pkg-config, nasm and the development libraries for fontconfig, xkbcommon, Wayland, X11, xcb, D-Bus, udev and OpenSSL. Packaging needs `rpm`/`rpmbuild`, `dpkg-deb`, `squashfs-tools` (`mksquashfs`), `zstd`, binutils (`readelf`, `strip`) and `curl` (AppImage runtime download).
+
+On Arch Linux:
+
+```bash
+sudo pacman -S --needed base-devel git rustup nodejs npm clang cmake pkgconf nasm fontconfig libxkbcommon wayland libx11 libxcb dbus systemd-libs openssl rpm-tools squashfs-tools zstd binutils curl
+rustup default stable
+./Build-Wazi-Linux.sh
+```
+
+On Debian/Ubuntu:
+
+```bash
+sudo apt-get install -y clang cmake pkg-config nasm libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev rpm squashfs-tools zstd binutils curl
+./Build-Wazi-Linux.sh
+```
+
+`Build-Wazi-Linux.sh` runs `cargo build --locked -p opencode-desktop --profile release-quick` with `OPENCODE_RUNE_EMBED_PLUGINS=1`, `OPENCODE_RUNE_WINDOW_TITLE='Wazi Code'`, `OPENCODE_RUNE_BUNDLE_ID='dev.wazi.code'`, `OPENCODE_RUNE_URL_SCHEME='wazi'`, `OPENCODE_RUNE_VERSION` (read from `apps/desktop/src/wazi_version.rs`) and `OPENCODE_RUNE_BUILD_CHANNEL=local`. It downloads the pinned OpenCode CLI 2.6.3 for the host architecture and writes the artifacts from `packaging/linux/package-wazi-linux.sh` into `target/Wazi-Code-Linux/`:
+
+| Artifact | Use |
+| --- | --- |
+| `Wazi-Code-0.8.0-linux-<arch>.tar.zst` | Deterministic archive of `bin/` and `share/` (an XDG prefix for `~/.local`, or the contents of `/usr`). Extract under `~/.local` with `tar --zstd -xf ... -C ~/.local` and run `~/.local/bin/wazi-code`; the bundled CLI lands at `~/.local/share/opencode-rune/opencode-cli`. |
+| `.deb` | Debian/Ubuntu: `sudo apt install ./Wazi-Code-0.8.0-linux-x64.deb` |
+| `.rpm` | Fedora/openSUSE: `sudo dnf install ./Wazi-Code-0.8.0-linux-x64.rpm` |
+| `.AppImage` | `chmod +x` and run; the pinned type2 runtime also supports `--appimage-extract-and-run`. |
+| `SHA256SUMS` | `sha256sum --check SHA256SUMS` |
+
+On Arch Linux the PKGBUILD in `packaging/arch/` installs the release tarball (desktop binary, bundled CLI, desktop entry, hicolor icons and licenses) under `/usr`:
+
+```bash
+cd packaging/arch
+makepkg -si
+```
+
+The `.desktop` entry in the archive points at `/usr/bin/wazi-code`, so a `~/.local` extraction should be launched with `~/.local/bin/wazi-code` directly rather than through the desktop file. `wazi-code --version` prints `opencode-rune 0.8.0 (local)`.
+
+The Egress router uses system tools on Linux: `warp-cli` from Cloudflare WARP (`cloudflare-warp-bin` on AUR, `cloudflare-warp` from Cloudflare's repository) for WARP, `tor` for Tor, `wireguard-tools` (`wg-quick`, `wg`) for WireGuard, `iproute2` (`ss`, `ip`) for port and route checks, and `polkit` (`pkexec`) or `sudo` for elevated restarts. On Linux the WARP daemon service is `warp-svc` (`sudo systemctl enable --now warp-svc`); WARP proxy preferences live in `~/.local/share/wazi-code/egress.json`. Reset usage stops only Wazi's private bundled engine (PID from its own `engine/state/opencode/service.json`, checked against the process image) and relaunches the app in its own process group. Linux packages ship no bundled browser engine because the browser-engine index has no `linux-x64` target; the browser pane reports itself unavailable.
+
+GitHub Actions builds the same packages on `ubuntu-24.04` with Zig targeting glibc 2.31 (`.github/workflows/wazi-linux.yml`, job `package`, run by a `v*` tag or manually with the `package` input) and publishes `Wazi-Code-<version>-linux-x64.*` plus `SHA256SUMS` to the matching GitHub release.
 
 ## Changes in 0.3
 

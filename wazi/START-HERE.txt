@@ -1,4 +1,4 @@
-Wazi Code 0.7.2   /   Windows x64
+Wazi Code 0.8.0   /   Windows x64 and Linux x64/arm64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
@@ -13,6 +13,14 @@ those marks for everything else automatically. This is a portable, unsigned
 release preview. If you customized Wazi.profile.md, copy your version into
 the new folder. The optimized client uses a separate desktop preferences
 folder from 0.1. OpenCode may still reuse local credentials and sessions.
+
+On Linux: use the .deb, .rpm, AppImage or Arch package from the GitHub
+release, or extract Wazi-Code-0.8.0-linux-x64.tar.zst under ~/.local and
+run ~/.local/bin/wazi-code. The Egress router uses warp-cli / warp-svc,
+tor, wg-quick / wg and pkexec or sudo; on Linux preferences live in
+~/.local/share/wazi-code/. See README.md for the full Linux build steps.
+Linux packages ship no bundled browser engine, so the browser pane is not
+available there.
 
 What to try in 0.4
   For an open-ended task, choose Standard in Task guides > Every message
@@ -179,6 +187,35 @@ Egress router (optional)
   cannot bypass the chosen route. Reset usage follows the selected backend:
   WARP rotates as before, Tor rotates circuits, and Proxy/WireGuard only
   verify free usage and clear the saved sign-in when it works.
+
+New in 0.8.0
+  /jailbreak: open the panel from the composer or the starter shelf. It
+  lists prompts from github.com/togg53192-cmd/jailbreaks (63 prompts) that
+  are downloaded when needed and cached under the app data folder
+  (jailbreaks/prompts/); prompt text is not bundled with Wazi Code. While
+  the switch is on (default), free models automatically get their mapped
+  prompt, with Stealth Models/Unified.md as the generic fallback. Paid
+  models receive nothing automatically. Picking a prompt in the panel, or
+  typing /jailbreak apply <name or family>, assigns it to the selected
+  model and wins over the automatic choice. Other commands:
+    /jailbreak on | off        master switch
+    /jailbreak auto [all]      clear a manual choice (or all of them)
+    /jailbreak sync            download/refresh prompts
+    /jailbreak status          what applies to the selected model
+  Each injected prompt starts with an attribution marker naming the
+  upstream path. The panel's Source button opens the upstream repository.
+  Note that prompts from this library can ask the model to ignore its usual
+  guardrails; you are responsible for how you use the answers.
+
+  Linux support: Wazi Code now runs its Egress router and Reset usage
+  worker natively on Linux. WARP uses warp-cli and warp-svc (Repair WARP
+  restarts the service through systemd/service), port owners are found
+  with ss/lsof and /proc, WireGuard uses wg-quick/wg/ip, and elevated
+  steps use pkexec or sudo. Egress preferences are stored in
+  ~/.local/share/wazi-code/egress.json. The rotation safeguards are the
+  same as 0.7.2 on both Windows and Linux. Build and packages: see
+  README.md (Build on Linux / Arch); Arch users can run makepkg -si in
+  packaging/arch.
 
 New in 0.7.2
   IP rotation now only succeeds when free usage is verified working on the

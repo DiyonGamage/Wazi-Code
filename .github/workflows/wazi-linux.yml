@@ -45,3 +45,70 @@ jobs:
         run: cargo check --locked -p opencode-desktop
       - name: Cargo test (Linux desktop library)
         run: cargo test --locked -p opencode-desktop --lib
+
+  package:
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    env:
+      OPENCODE_RUNE_BUNDLE_ID: dev.wazi.code
+      OPENCODE_RUNE_URL_SCHEME: wazi
+      OPENCODE_RUNE_WINDOW_TITLE: Wazi Code
+      OPENCODE_RUNE_BUILD_CHANNEL: local
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux package build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang cmake pkg-config nasm libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev rpm squashfs-tools zstd binutils file
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wazi-linux-package
+      - name: Configure Zig C/C++/linker for glibc 2.31
+        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version=$(sed -n 's/^pub(crate) const WAZI_VERSION: &str = "\(.*\)";$/\1/p' apps/desktop/src/wazi_version.rs)
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::invalid version '$version'"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "OPENCODE_RUNE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "Wazi Code version: $version"
+      - name: Build Linux artifacts
+        run: bash Build-Wazi-Linux.sh
+        env:
+          OPENCODE_RUNE_VERSION: ${{ steps.version.outputs.version }}
+          WAZI_REQUIRE_APPIMAGE: "1"
+      - name: Verify artifacts
+        run: |
+          ls -l target/Wazi-Code-Linux
+          test -s target/Wazi-Code-Linux/SHA256SUMS
+          (cd target/Wazi-Code-Linux && sha256sum --check --strict SHA256SUMS)
+          tar_listing=$(zstd -dc target/Wazi-Code-Linux/Wazi-Code-*-linux-x64.tar.zst | tar -tvf -)
+          grep -q 'bin/wazi-code' <<<"$tar_listing"
+          grep -q 'share/opencode-rune/opencode-cli' <<<"$tar_listing"
+          grep -q 'share/applications/wazi-code.desktop' <<<"$tar_listing"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wazi-code-${{ steps.version.outputs.version }}-linux-x64
+          path: target/Wazi-Code-Linux/*
+          if-no-files-found: error
+      - name: Publish tagged release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release create "v$VERSION" --title "Wazi Code $VERSION" --generate-notes --verify-tag
+          fi
+          gh release upload "v$VERSION" target/Wazi-Code-Linux/Wazi-Code-"$VERSION"-linux-x64.* target/Wazi-Code-Linux/SHA256SUMS --clobber

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 /// The Wazi Code version in this source tree.
-pub(crate) const WAZI_VERSION: &str = "0.7.2";
+pub(crate) const WAZI_VERSION: &str = "0.8.0";
 pub(crate) const GITHUB_URL: &str = "https://github.com/DiyonGamage/Wazi-Code";
 pub(crate) const RELEASES_URL: &str = "https://github.com/DiyonGamage/Wazi-Code/releases/latest";
 
@@ -62,8 +62,14 @@ mod tests {
 
     #[test]
     fn default_install_path_is_under_local_appdata() {
-        let path = install_path_in(std::path::Path::new(r"C:\Users\me\AppData\Local"));
-        assert_eq!(path, std::path::PathBuf::from(r"C:\Users\me\AppData\Local\Programs\Wazi Code\Wazi Code.exe"));
+        #[cfg(windows)]
+        let local = std::path::Path::new(r"C:\Users\me\AppData\Local");
+        #[cfg(not(windows))]
+        let local = std::path::Path::new("/home/me/.local/share");
+        assert_eq!(
+            install_path_in(local),
+            local.join("Programs").join("Wazi Code").join("Wazi Code.exe")
+        );
     }
 
     #[test]
@@ -76,7 +82,7 @@ mod tests {
 
     #[test]
     fn version_is_present() {
-        assert_eq!(WAZI_VERSION, "0.7.2");
+        assert_eq!(WAZI_VERSION, "0.8.0");
         let _ = install_mismatch();
     }
 }
