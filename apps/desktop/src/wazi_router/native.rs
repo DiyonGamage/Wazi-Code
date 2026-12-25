@@ -8,7 +8,7 @@ use opencode_ui::{
     widgets::{self, DialogKind, Fit},
 };
 use rune::{El, Key, TextEdit, Tx, row, spacer, text};
-use rune_kit::{ButtonVariant, TextInput};
+use rune_kit::{ButtonVariant, TextArea, TextInput};
 
 use super::{Backend, Job, Msg, Prefs, Report, load_prefs, save_prefs, worker::run_job};
 use crate::{App, pickers::PickerHost as _, rotation_guard, wazi_version};
@@ -74,11 +74,18 @@ struct RouterState {
     tor_port_edit: TextEdit,
     wg_edit: TextEdit,
     /// Shared IP-rotation cooldown (Cloudflare refused a new registration), refreshed by `poll`.
+    /// Only Cloudflare WARP uses this cooldown; Tor and Proxy Pool rotations are not gated by it.
     cooldown: Option<rotation_guard::Cooldown>,
     last_cooldown_check_ms: i64,
 }
 
 fn refresh_cooldown_state(state: &mut RouterState, wall: i64, force: bool) -> bool {
+    if state.prefs.backend != Backend::Warp {
+        let changed = state.cooldown.is_some();
+        state.cooldown = None;
+        state.last_cooldown_check_ms = wall;
+        return changed;
+    }
     let expired = state.cooldown.as_ref().is_some_and(|cd| wall >= cd.until);
     if !force
         && !expired
@@ -255,19 +262,24 @@ fn spawn_job(s: &mut App, job: Job) -> bool {
         return false;
     }
     if matches!(job, Job::Rotate { .. }) {
-        let wall = rotation_guard::now_ms();
-        if let Some(cd) = rotation_guard::active(wall) {
-            let message = rotation_guard::wait_message(&cd, wall);
-            {
-                let state = s.kernel.slots.get_mut(&STATE);
-                state.cooldown = Some(cd);
-                state.last_cooldown_check_ms = wall;
-                push_line(state, message.clone());
+        // Only Cloudflare WARP registrations share the 45-minute cooldown. Tor circuits and
+        // Proxy Pool candidates are rotated on their own schedules.
+        let backend = s.kernel.slots.get(&STATE).prefs.backend;
+        if backend == Backend::Warp {
+            let wall = rotation_guard::now_ms();
+            if let Some(cd) = rotation_guard::active(wall) {
+                let message = rotation_guard::wait_message(&cd, wall);
+                {
+                    let state = s.kernel.slots.get_mut(&STATE);
+                    state.cooldown = Some(cd);
+                    state.last_cooldown_check_ms = wall;
+                    push_line(state, message.clone());
+                }
+                if matches!(job, Job::Rotate { auto: false }) {
+                    crate::status_toast::say(s, "Egress router", &message);
+                }
+                return false;
             }
-            if matches!(job, Job::Rotate { auto: false }) {
-                crate::status_toast::say(s, "Egress router", &message);
-            }
-            return false;
         }
     }
     let clears_limit = matches!(job, Job::Rotate { .. });
@@ -372,10 +384,28 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                         state.prefs.wg_tunnel = tunnel.clone();
                         state.prefs.wg_started = *started;
                     }
-                    let save = (outcome.ok && outcome.enable_routing)
+                    let mut save = (outcome.ok && outcome.enable_routing)
                         || outcome.trusted_changed != 0
                         || outcome.wireguard.is_some()
                         || (deactivate && outcome.ok);
+                    // Workers persist a promoted Proxy Pool candidate (and a template session
+                    // token) directly to disk. Mirror it back into the dialog state so later
+                    // saves do not overwrite it with a stale value, and resolve/persist the
+                    // initial candidate when none is stored yet.
+                    if state.prefs.backend == Backend::Proxy {
+                        let disk = load_prefs();
+                        if disk.proxy == state.prefs.proxy {
+                            if state.prefs.proxy_active != disk.proxy_active {
+                                state.prefs.proxy_active = disk.proxy_active;
+                                save = true;
+                            }
+                            if state.prefs.persisted_proxy_active().is_none()
+                                && state.prefs.ensure_proxy_active().is_ok()
+                            {
+                                save = true;
+                            }
+                        }
+                    }
                     // Refresh route health on every finished job; enabling routing already
                     // verified the route is live. WARP reports health from its tunnel check
                     // (proxy mode + connected + listening + real WARP trace), not from the
@@ -534,8 +564,9 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_millis(remaining as u64));
         }
     }
-    // Automatic rotation: unexpired free-tier hold, routing and auto-rotate on, WARP backend only
-    // (only WARP has a free-tier limit tied to its rotating egress address).
+    // Automatic rotation: unexpired free-tier hold, routing and auto-rotate on, and a rotatable
+    // backend (Cloudflare WARP, Tor, or a Proxy Pool with several entries or a {session} template).
+    // A WARP cooldown pauses its automatic attempts; Tor and Proxy Pool use the ledger instead.
     let hold = crate::free_limit::hold_reset(s);
     let now = now_ms(s);
     {
@@ -578,7 +609,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
         };
         state.loaded
             && state.prefs.enabled
-            && state.prefs.backend == Backend::Warp
+            && state.prefs.rotatable()
             && state.prefs.auto
             && matches!(state.phase, Phase::Idle)
             && hold.is_some()
@@ -620,13 +651,24 @@ fn status_text(state: &RouterState) -> String {
     } else {
         String::new()
     };
-    let cooldown = match &state.cooldown {
-        Some(cd) => format!("\n{}", rotation_guard::wait_message(cd, rotation_guard::now_ms())),
-        None => String::new(),
+    let cooldown = if prefs.backend == Backend::Warp {
+        match &state.cooldown {
+            Some(cd) => format!("\n{}", rotation_guard::wait_message(cd, rotation_guard::now_ms())),
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let rotate_note = if prefs.rotatable() {
+        format!("\nAuto-rotate {auto} · {}", if prefs.owns_auto_rotation() { "Egress router owns it while Routing is on" } else { "Reset usage takes over while Routing is off" })
+    } else if prefs.backend == Backend::Proxy && !prefs.proxy.trim().is_empty() {
+        "\nSingle static proxy: add more URLs (one per line) or a {session} template to enable rotation.".to_owned()
+    } else {
+        String::new()
     };
     let Some(report) = &state.report else {
         return format!(
-            "Backend {} · Routing {routing}\nOpen Refresh to check the route.{watch}{trusted}{cooldown}",
+            "Backend {} · Routing {routing}\nOpen Refresh to check the route.{rotate_note}{watch}{trusted}{cooldown}",
             prefs.backend.label()
         );
     };
@@ -672,7 +714,7 @@ fn status_text(state: &RouterState) -> String {
     let ip = if report.ip.is_empty() { "—".to_owned() } else { report.ip.clone() };
     let warp = if report.warp.is_empty() { "—".to_owned() } else { report.warp.clone() };
     format!(
-        "{} · {} · {conn}\n{ip} · warp={warp}\nRouting {routing}{detail}{watch}{trusted}{cooldown}",
+        "{} · {} · {conn}\n{ip} · warp={warp}\nRouting {routing}{rotate_note}{detail}{watch}{trusted}{cooldown}",
         prefs.backend.label(),
         report.mode
     )
@@ -681,8 +723,8 @@ fn status_text(state: &RouterState) -> String {
 fn backend_hint(backend: Backend) -> &'static str {
     match backend {
         Backend::Warp => "Routes the engine through Cloudflare WARP's local proxy. WARP's service status is checked separately from tunnel health: a real WARP trace must pass through 127.0.0.1. Auto-rotate gets a fresh address when free usage is limited; every new address is verified before Wazi switches to it. If WARP is stuck, use Repair WARP.",
-        Backend::Proxy => "Send the engine through your own HTTP(S) or SOCKS5 proxy. SOCKS5 runs through a local loopback bridge. Credentials stay on this PC and are never shown in diagnostics.",
-        Backend::Tor => "Use your system Tor's SOCKS port (default 9050) through a local bridge. Rotation needs Tor's ControlPort (9051) with cookie or password auth; each new exit is verified for free usage before it is kept.",
+        Backend::Proxy => "Send the engine through your own HTTP(S) or SOCKS5 proxy. Wazi keeps one local gateway: a single URL is a static proxy; several URLs (one per line), or a URL template containing {session}, make a Proxy Pool that rotates exits automatically when free usage is limited. Credentials stay on this PC and are never shown in diagnostics.",
+        Backend::Tor => "Use your system Tor's SOCKS port (default 9050) through the local gateway. Auto-rotate gets a new Tor circuit when free usage is limited; rotation needs Tor's ControlPort (9051) with cookie or password auth, and each new exit is verified for free usage before Wazi switches to it.",
         Backend::WireGuard => "Activate a full-tunnel WireGuard .conf with the system WireGuard tools (the WireGuard app on Windows, wg-quick on Linux); the engine then goes direct through that system tunnel. This backend is not rotated automatically.",
     }
 }
@@ -703,32 +745,60 @@ fn diagnostics_text(state: &RouterState) -> String {
         None => out.push_str("Install: running copy is the default install, or no default install was found.\n"),
     }
     out.push_str(&format!(
-        "Backend: {}\nRouting: {} · Auto-rotate: {}\nRoute health: {}\n",
+        "Backend: {}\nRouting: {} · Auto-rotate: {} · Rotatable: {}\nRoute health: {}\n",
         prefs.backend.label(),
         if prefs.enabled { "On" } else { "Off" },
         if prefs.auto { "On" } else { "Off" },
+        prefs.rotatable(),
         match state.proxy_alive {
             Some(true) => "reachable",
             Some(false) => "not reachable",
             None => "not checked",
         }
     ));
+    match super::gateway_status() {
+        Some(gw) => out.push_str(&format!(
+            "Local gateway: 127.0.0.1:{} -> {} · generation {} · {} open connection(s) · {} finishing on the previous exit\n",
+            gw.port, gw.upstream_redacted, gw.generation, gw.connections, gw.old_connections
+        )),
+        None => out.push_str("Local gateway: not running\n"),
+    }
     match prefs.backend {
         Backend::Warp => out.push_str(&format!("WARP proxy port: 127.0.0.1:{}\n", prefs.port)),
-        Backend::Proxy => {
-            let proxy = if prefs.proxy.trim().is_empty() {
-                "not set".to_owned()
-            } else {
-                match super::ProxySpec::parse(&prefs.proxy) {
-                    Ok(spec) => spec.redacted(),
-                    Err(_) => "(invalid proxy URL)".to_owned(),
+        Backend::Proxy => match prefs.pool() {
+            Ok(pool) => {
+                let shape = if pool.has_template() {
+                    "template ({session})"
+                } else if pool.len() > 1 {
+                    "list"
+                } else {
+                    "single static"
+                };
+                out.push_str(&format!(
+                    "Proxy pool: {shape} · {} entries · rotatable={}\n",
+                    pool.len(),
+                    pool.rotatable()
+                ));
+                match prefs.persisted_proxy_active() {
+                    Some(candidate) => out.push_str(&format!(
+                        "Proxy active (redacted): {}\n",
+                        super::redacted_proxy(&candidate)
+                    )),
+                    None if pool.has_template() => {
+                        out.push_str("Proxy active (redacted): new template session\n")
+                    }
+                    None => out.push_str(&format!(
+                        "Proxy active (redacted): {} (resolved on use)\n",
+                        super::proxy_mode_label(prefs)
+                    )),
                 }
-            };
-            out.push_str(&format!("Proxy (redacted): {proxy}\n"));
-        }
+            }
+            Err(err) => out.push_str(&format!("Proxy pool: invalid ({err})\n")),
+        },
         Backend::Tor => out.push_str(&format!(
-            "Tor SOCKS: 127.0.0.1:{} · control password: {}\n",
+            "Tor SOCKS: 127.0.0.1:{} · control port: 127.0.0.1:{} · control password: {}\n",
             prefs.tor_port,
+            super::tor_control_port(prefs.tor_port),
             if prefs.tor_password.is_empty() { "not set" } else { "set (hidden)" }
         )),
         Backend::WireGuard => out.push_str(&format!(
@@ -789,14 +859,18 @@ fn diagnostics_text(state: &RouterState) -> String {
     } else {
         out.push_str("Report: not checked yet\n");
     }
-    if let Some(cd) = &state.cooldown {
-        out.push_str(&format!(
-            "IP rotation cooldown: active until {} ({})\n",
-            rotation_guard::datetime_label(cd.until),
-            cd.reason
-        ));
+    if prefs.backend == Backend::Warp {
+        if let Some(cd) = &state.cooldown {
+            out.push_str(&format!(
+                "IP rotation cooldown: active until {} ({})\n",
+                rotation_guard::datetime_label(cd.until),
+                cd.reason
+            ));
+        } else {
+            out.push_str("IP rotation cooldown: none\n");
+        }
     } else {
-        out.push_str("IP rotation cooldown: none\n");
+        out.push_str("IP rotation cooldown: not used by this backend (only Cloudflare WARP registrations pause)\n");
     }
     if state.lines.is_empty() {
         out.push_str("Recent steps: none\n");
@@ -820,12 +894,16 @@ fn card(s: &App, p: &Pal) -> El {
     };
     let warp_report = state.report.as_ref().filter(|r| r.backend == "warp");
     let warp_managed = state.prefs.backend == Backend::Warp && warp_report.is_some_and(|r| r.managed);
-    let rotate_allowed = matches!(state.prefs.backend, Backend::Warp | Backend::Tor) && installed && !warp_managed;
-    let cooldown_until = state
-        .cooldown
-        .as_ref()
-        .map(|cd| cd.until)
-        .filter(|until| *until > rotation_guard::now_ms());
+    let rotate_allowed = state.prefs.rotatable() && installed && !warp_managed;
+    let cooldown_until = if state.prefs.backend == Backend::Warp {
+        state
+            .cooldown
+            .as_ref()
+            .map(|cd| cd.until)
+            .filter(|until| *until > rotation_guard::now_ms())
+    } else {
+        None
+    };
     let repair_allowed = state.prefs.backend == Backend::Warp
         && installed
         && (state.proxy_alive == Some(false)
@@ -842,8 +920,10 @@ fn card(s: &App, p: &Pal) -> El {
         .gap(8.0)
         .child(text("Egress router").font(TITLE).color(p.text))
         .child(
-            text("Route this app's AI traffic through Cloudflare WARP, a proxy, Tor, or a WireGuard tunnel. \
-                  Pick a working backend; Wazi verifies the route before turning it on. Nothing else on this PC changes.")
+            text("Route this app's AI traffic through Cloudflare WARP, a proxy pool, Tor, or a WireGuard tunnel. \
+                  Pick a working backend; Wazi verifies the route before turning it on. When free usage is limited, \
+                  a rotatable backend (WARP, Tor, or a multi-entry/{session} Proxy Pool) switches to a new exit it has \
+                  verified first. Nothing else on this PC changes.")
                 .font(widgets::BODY)
                 .color(p.muted)
                 .wrap()
@@ -872,6 +952,8 @@ fn card(s: &App, p: &Pal) -> El {
                     state.report = None;
                     state.lines.clear();
                     state.proxy_alive = None;
+                    state.cooldown = None;
+                    state.last_cooldown_check_ms = 0;
                     save_prefs(&state.prefs);
                     spawn_job(s, Job::Status);
                 })
@@ -886,16 +968,25 @@ fn card(s: &App, p: &Pal) -> El {
     match state.prefs.backend {
         Backend::Proxy => {
             card = card.child(
-                TextInput::new(&state.proxy_edit)
+                TextArea::new(&state.proxy_edit)
                     .width(None)
-                    .placeholder("http://host:port or socks5://user:pass@host:port")
-                    .label("Proxy URL")
+                    .rows(3)
+                    .max_height(120.0)
+                    .placeholder("http://host:port\nsocks5://user:pass@host:1080\nhttp://user-session-{session}:pass@host:port")
+                    .label("Proxy pool")
+                    .return_inserts_newline(true)
                     .disabled(locked)
                     .on_edit_opt(|s: &mut App| Some(&mut s.kernel.slots.get_mut(&STATE).proxy_edit))
                     .on_change(|s: &mut App, _tx: &mut Tx| {
                         let state = s.kernel.slots.get_mut(&STATE);
-                        state.prefs.proxy = state.proxy_edit.text.trim().to_owned();
-                        save_prefs(&state.prefs);
+                        let next = state.proxy_edit.text.trim().to_owned();
+                        if state.prefs.proxy != next {
+                            state.prefs.proxy = next;
+                            // A changed pool invalidates the persisted active candidate; the
+                            // worker resolves and persists a fresh one on the next job.
+                            state.prefs.proxy_active.clear();
+                            save_prefs(&state.prefs);
+                        }
                     })
                     .build(k)
                     .key("wazi-egress-proxy"),
@@ -964,9 +1055,15 @@ fn card(s: &App, p: &Pal) -> El {
                 .key("wazi-egress-refresh"),
         );
     if rotate_allowed {
+        let rotate_name = match state.prefs.backend {
+            Backend::Warp => "Rotate IP",
+            Backend::Tor => "New Tor exit",
+            Backend::Proxy => "Rotate proxy exit",
+            Backend::WireGuard => "Rotate",
+        };
         let (rotate_label, cooling) = match cooldown_until {
-            Some(until) => (format!("Rotate IP · paused until {}", rotation_guard::time_label(until)), true),
-            None => ("Rotate IP".to_owned(), false),
+            Some(until) => (format!("{rotate_name} · paused until {}", rotation_guard::time_label(until)), true),
+            None => (rotate_name.to_owned(), false),
         };
         actions = actions.child(
             widgets::button(rotate_label, ButtonVariant::Contrast)
@@ -1024,7 +1121,7 @@ fn card(s: &App, p: &Pal) -> El {
                     .key("wazi-egress-restart"),
             ),
     );
-    // Bottom row: routing toggle, auto-rotate (WARP only), Done.
+    // Bottom row: routing toggle, auto-rotate (rotatable backends), Done.
     let mut bottom = row().mt(2.0).w_full().center_y().gap(6.0).child(
         widgets::button(
             if state.prefs.enabled { "Routing · On" } else { "Routing · Off" },
@@ -1073,7 +1170,7 @@ fn card(s: &App, p: &Pal) -> El {
         .build(k)
         .key("wazi-egress-routing"),
     );
-    if state.prefs.backend == Backend::Warp {
+    if state.prefs.rotatable() {
         bottom = bottom.child(
             widgets::button(
                 if state.prefs.auto { "Auto-rotate · On" } else { "Auto-rotate · Off" },

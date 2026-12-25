@@ -4,11 +4,11 @@ cd /d "%~dp0"
 title Wazi Code - Local build
 set "app=%~dp0target\Wazi Code\Wazi Code.exe"
 if /i "%~1"=="rebuild" goto build
-if not exist "target\Wazi Code\.ready-0.8.0" goto build
+if not exist "target\Wazi Code\.ready-0.9.0" goto build
 for %%F in ("Wazi Code.exe" "Wazi Connect.exe" "opencode-cli.exe" "gh.exe" "Browser\index.json" "Browser\engine.tar.zst") do if not exist "target\Wazi Code\%%~F" goto build
 goto run
 :build
-echo Wazi Code 0.8.0   /   Local Windows x64 build
+echo Wazi Code 0.9.0   /   Local Windows x64 build
 echo First build downloads dependencies and may take some time.
 echo Leave this window open. The app will start when the build succeeds.
 for %%P in (git rustup cargo node go powershell) do (
@@ -18,11 +18,11 @@ for %%P in (git rustup cargo node go powershell) do (
     goto failed
   )
 )
-if exist "target\Wazi Code\.ready-0.8.0" del "target\Wazi Code\.ready-0.8.0"
+if exist "target\Wazi Code\.ready-0.9.0" del "target\Wazi Code\.ready-0.9.0"
 powershell.exe -NoProfile -File "%~dp0Build-Wazi.ps1" -Optimized
 if errorlevel 1 goto failed
 if not exist "%app%" goto failed
-echo ready>"target\Wazi Code\.ready-0.8.0"
+echo ready>"target\Wazi Code\.ready-0.9.0"
 :run
 start "" /D "%~dp0target\Wazi Code" "%app%"
 if errorlevel 1 goto failed

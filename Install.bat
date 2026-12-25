@@ -4,7 +4,7 @@ title Wazi Code - Installer
 cd /d "%~dp0"
 
 echo.
-echo  Wazi Code 0.8.0 - Windows x64 installer
+echo  Wazi Code 0.9.0 - Windows x64 installer
 echo  =======================================
 echo.
 echo  This installs Wazi Code for your Windows account only.

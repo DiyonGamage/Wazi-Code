@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(windows)]
@@ -5,8 +6,12 @@ use std::os::windows::process::CommandExt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use wazi_egress::ledger::{bucket_key, candidate_key, now_ms as ledger_now_ms};
+use wazi_egress::proxy::ProxySpec;
 
-use super::{Backend, Job, Msg, Outcome, Prefs, ProxySpec, Report};
+use super::{
+    Backend, CurrentAction, Job, Msg, Outcome, Prefs, Report, RotationResult, current_action,
+};
 use crate::rotation_guard;
 use crate::usage_probe::{self, Usage};
 
@@ -314,7 +319,7 @@ fn brief(text: &str) -> String {
     }
 }
 
-fn sentence(text: &str) -> String {
+pub(crate) fn sentence(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.ends_with(['.', '!', '?', ')']) {
         trimmed.to_owned()
@@ -327,12 +332,10 @@ fn sentence(text: &str) -> String {
 /// a system-wide mode still carries the traffic, confirmed by the trace's `warp=` field).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// Loopback HTTP proxy (WARP's local proxy or Wazi's SOCKS bridge).
+    /// Loopback HTTP proxy (Wazi's local egress gateway).
     Proxy(u16),
     /// Direct connection (or system-wide WireGuard tunnel).
     Direct,
-    /// External HTTP(S) proxy URL (may embed credentials; never print it raw).
-    Url(String),
 }
 
 /// First choice: probe in-process with ureq. With a proxy this works even when `curl.exe` is
@@ -344,7 +347,6 @@ fn probe_ureq(route: &Route, timeout: Duration) -> Result<Trace, String> {
         .max_redirects(0);
     let proxy_url = match route {
         Route::Proxy(port) => Some(format!("http://127.0.0.1:{port}")),
-        Route::Url(url) => Some(url.clone()),
         Route::Direct => None,
     };
     let config = match proxy_url {
@@ -427,7 +429,7 @@ fn probe_curl(route: &Route, scheme: &str, timeout: Duration) -> Result<Trace, S
         secs.min(4).to_string(),
         "--noproxy".into(),
         match route {
-            Route::Proxy(_) | Route::Url(_) => String::new(),
+            Route::Proxy(_) => String::new(),
             Route::Direct => "*".into(),
         },
     ];
@@ -435,10 +437,6 @@ fn probe_curl(route: &Route, scheme: &str, timeout: Duration) -> Result<Trace, S
         Route::Proxy(port) => {
             args.push("-x".into());
             args.push(format!("{scheme}://127.0.0.1:{port}"));
-        }
-        Route::Url(url) => {
-            args.push("-x".into());
-            args.push(url.clone());
         }
         Route::Direct => {}
     }
@@ -502,7 +500,6 @@ pub(crate) fn probe_route(route: Route, deadline: Instant, max_each: Duration) -
     }
     let curls: &[(&str, &str)] = match route {
         Route::Proxy(_) => &[("http", "curl over HTTP proxy"), ("socks5h", "curl over SOCKS5 proxy")],
-        Route::Url(_) => &[("", "curl over the configured proxy")],
         Route::Direct => &[("", "curl direct")],
     };
     for &(scheme, label) in curls {
@@ -560,10 +557,6 @@ fn verify_with(route: Route, budget: Duration, max_each: Duration, require_warp:
                 detail = match route {
                     Route::Proxy(port) => format!(
                         "Traffic reached 127.0.0.1:{port} but not Cloudflare WARP (warp={}).",
-                        if found.warp.is_empty() { "missing" } else { &found.warp }
-                    ),
-                    Route::Url(_) => format!(
-                        "Traffic reached the configured proxy but not Cloudflare WARP (warp={}).",
                         if found.warp.is_empty() { "missing" } else { &found.warp }
                     ),
                     Route::Direct => format!(
@@ -1328,16 +1321,75 @@ fn warp_status(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
 fn job_rotate(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
     match prefs.backend {
         Backend::Warp => warp_rotate(&prefs, step),
-        Backend::Tor => tor_rotate(&prefs, step),
+        Backend::Tor => tor_rotate_job(&prefs, step),
+        Backend::Proxy if prefs.rotatable() => proxy_rotate_job(&prefs, step),
         Backend::Proxy => fail_outcome(
-            "Rotation is only available for Cloudflare WARP and Tor. Change the Proxy exit, or rotate on your provider's side.",
+            "Rotation is not available for a single static proxy. Add another proxy line or a URL template containing {session} to make a rotating Proxy Pool, then try again.",
             Some(proxy_report(&prefs)),
         ),
         Backend::WireGuard => fail_outcome(
-            "Rotation is only available for Cloudflare WARP and Tor. Reconnect your WireGuard tunnel to change its endpoint.",
+            "Rotation is not available for WireGuard. Reconnect your WireGuard tunnel to change its endpoint.",
             Some(wireguard_report(&prefs)),
         ),
     }
+}
+
+/// Runs the shared Proxy Pool or Tor rotation with the bundled CLI and converts its result to
+/// an Egress worker outcome (the report carries the promoted exit and mode label).
+fn shared_rotation_outcome(prefs: &Prefs, result: RotationResult) -> Outcome {
+    let mut report = match prefs.backend {
+        Backend::Proxy => proxy_report_light(prefs),
+        Backend::Tor => tor_report_light(prefs),
+        _ => Report::default(),
+    };
+    if !result.mode.is_empty() {
+        report.mode = result.mode;
+    }
+    report.ip = result.ip;
+    report.warp = result.warp;
+    report.connected = result.ok;
+    if !result.ok {
+        report.detail = result.detail;
+    }
+    Outcome {
+        ok: result.ok,
+        summary: result.summary,
+        report: Some(report),
+        restart_engine: result.restart_engine,
+        enable_routing: false,
+        trusted_changed: 0,
+        wireguard: None,
+    }
+}
+
+fn proxy_rotate_job(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    let Some(probe) = usage_probe::probe_binary() else {
+        return fail_outcome(
+            "The bundled OpenCode CLI was not found, so free usage could not be verified. Rotation was not attempted.",
+            Some(proxy_report_light(prefs)),
+        );
+    };
+    let result = super::rotate_proxy_pool(prefs, &probe, &mut |line| step_text(step, line));
+    if !prefs.enabled {
+        // Routing is off, so nothing uses the gateway this rotation started; release it.
+        super::stop_gateway();
+    }
+    shared_rotation_outcome(prefs, result)
+}
+
+fn tor_rotate_job(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
+    let Some(probe) = usage_probe::probe_binary() else {
+        return fail_outcome(
+            "The bundled OpenCode CLI was not found, so free usage could not be verified. Rotation was not attempted.",
+            Some(tor_report_light(prefs)),
+        );
+    };
+    let result = super::rotate_tor(prefs, &probe, &mut |line| step_text(step, line));
+    if !prefs.enabled {
+        // Routing is off, so nothing uses the gateway this rotation started; release it.
+        super::stop_gateway();
+    }
+    shared_rotation_outcome(prefs, result)
 }
 
 fn keep_or_restore_trusted(cli: &Path, trusted: u8, enabled: bool) -> u8 {
@@ -1349,7 +1401,7 @@ fn keep_or_restore_trusted(cli: &Path, trusted: u8, enabled: bool) -> u8 {
     }
 }
 
-fn with_guidance(failure: &str, guidance: &str) -> String {
+pub(crate) fn with_guidance(failure: &str, guidance: &str) -> String {
     let head = sentence(failure);
     if guidance.is_empty() {
         head
@@ -1401,34 +1453,115 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             wireguard: None,
         };
     }
-    let route = Route::Proxy(port);
-    let mut before = match probe_route(route.clone(), Instant::now() + Duration::from_secs(8), Duration::from_secs(3)) {
-        Ok(trace) if trace.is_warp() => trace.ip,
-        _ => String::new(),
-    };
-    step_text(step, "Checking free usage on the current address…");
-    if usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line)) == Usage::Works {
-        match purge_free_identity() {
-            Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
-            Ok(false) => {}
-            Err(err) => step_text(step, format!("Note: could not clear the saved free sign-in ({err}).")),
+    // The engine always points at the stable local gateway; WARP rotation swaps the exit behind
+    // that gateway, so the engine keeps its environment and is not restarted.
+    let gateway_port = match super::ensure_gateway(super::warp_upstream(port)) {
+        Ok(gateway_port) => gateway_port,
+        Err(err) => {
+            let trusted_changed = keep_or_restore_trusted(&cli, trusted, prefs.enabled);
+            return Outcome {
+                ok: false,
+                summary: format!("Rotation was not attempted. {}", sentence(&err)),
+                report: Some(collect_report(Some(&cli), port)),
+                restart_engine: false,
+                enable_routing: false,
+                trusted_changed,
+                wireguard: None,
+            };
         }
-        let trusted_changed = keep_or_restore_trusted(&cli, trusted, prefs.enabled);
-        return Outcome {
-            ok: true,
-            summary: format!(
-                "Free usage already works on the current address{}. No rotation was needed.",
-                if before.is_empty() { String::new() } else { format!(" ({before})") }
-            ),
-            report: Some(collect_report(Some(&cli), port)),
-            restart_engine: false,
-            enable_routing: false,
-            trusted_changed,
-            wireguard: None,
-        };
+    };
+    let route = Route::Proxy(gateway_port);
+    let current_trace = probe_route(route.clone(), Instant::now() + Duration::from_secs(8), Duration::from_secs(3))
+        .ok()
+        .filter(|trace| trace.is_complete() && trace.is_warp());
+    let route_alive = current_trace.is_some();
+    let mut before = current_trace.as_ref().map(|trace| trace.ip.clone()).unwrap_or_default();
+    let mut ledger = super::load_ledger();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    if let Some(bucket) = bucket_key(&before) {
+        visited.insert(bucket);
+    }
+    step_text(step, "Checking free usage on the current address…");
+    let current = usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line));
+    match current_action(current, route_alive) {
+        CurrentAction::AlreadyWorks => {
+            if let Some(bucket) = bucket_key(&before) {
+                ledger.mark_works(&bucket, ledger_now_ms());
+                super::save_ledger(&ledger);
+            }
+            match purge_free_identity() {
+                Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
+                Ok(false) => {}
+                Err(err) => step_text(step, format!("Note: could not clear the saved free sign-in ({err}).")),
+            }
+            let trusted_changed = keep_or_restore_trusted(&cli, trusted, prefs.enabled);
+            return Outcome {
+                ok: true,
+                summary: format!(
+                    "Free usage already works on the current address{}. No rotation was needed.",
+                    if before.is_empty() { String::new() } else { format!(" ({before})") }
+                ),
+                report: Some(collect_report(Some(&cli), port)),
+                restart_engine: false,
+                enable_routing: false,
+                trusted_changed,
+                wireguard: None,
+            };
+        }
+        CurrentAction::StopNonIp => {
+            let detail = "The provider refused free usage for a non-IP reason; rotation stopped.".to_owned();
+            let trusted_changed = keep_or_restore_trusted(&cli, trusted, prefs.enabled);
+            let report = collect_report(Some(&cli), port);
+            return Outcome {
+                ok: false,
+                summary: with_guidance(&detail, usage_probe::NON_IP_GUIDANCE),
+                report: Some(report),
+                restart_engine: false,
+                enable_routing: false,
+                trusted_changed,
+                wireguard: None,
+            };
+        }
+        CurrentAction::StopUnverified => {
+            let detail = "Free usage could not be verified on the current address with the bundled CLI, so rotation was not attempted.".to_owned();
+            let trusted_changed = keep_or_restore_trusted(&cli, trusted, prefs.enabled);
+            let report = collect_report(Some(&cli), port);
+            return Outcome {
+                ok: false,
+                summary: with_guidance(
+                    &detail,
+                    "Check that the bundled CLI works and that the WARP tunnel is healthy, then try again.",
+                ),
+                report: Some(report),
+                restart_engine: false,
+                enable_routing: false,
+                trusted_changed,
+                wireguard: None,
+            };
+        }
+        CurrentAction::Rotate => {}
+    }
+    match current {
+        Usage::QuotaLimited => {
+            if let Some(bucket) = bucket_key(&before) {
+                ledger.mark_quota(&bucket, ledger_now_ms());
+            }
+            step_text(step, "This address is rate-limited for free usage; requesting a fresh registration…");
+        }
+        Usage::IpBlocked => {
+            if let Some(bucket) = bucket_key(&before) {
+                ledger.mark_ip_blocked(&bucket, ledger_now_ms());
+            }
+            step_text(step, "This address is blocked by an IP-reputation check; requesting a fresh registration…");
+        }
+        _ => step_text(step, "The current WARP address did not answer; requesting a fresh registration…"),
     }
     let mut failure = "Rotation did not produce a new address.".to_owned();
     let mut extra = String::new();
+    let mut probed = 0u32;
+    let mut any_quota = false;
+    let mut any_ip_blocked = false;
+    let mut last_verdict: Option<Usage> = None;
     for attempt in 1..=3u32 {
         if attempt > 1 {
             let backoff = (4u64 << (attempt - 2)) + u64::from((attempt * 7) % 3);
@@ -1453,8 +1586,8 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             continue;
         }
         step_text(step, "Waiting for the new address…");
-        let new_ip = match wait_new_address(route.clone(), &before, Duration::from_secs(30)) {
-            Ok(trace) => trace.ip,
+        let found = match wait_new_address(route.clone(), &before, Duration::from_secs(30)) {
+            Ok(trace) => trace,
             Err(last_route) => {
                 failure = format!("WARP connected, but a new address could not be confirmed: {last_route}");
                 extra = WARP_TUNNEL_GUIDANCE.to_owned();
@@ -1462,45 +1595,122 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
                 continue;
             }
         };
+        let new_ip = found.ip.clone();
         let was = if before.is_empty() { "unknown".to_owned() } else { before.clone() };
+        before = new_ip.clone();
+        let Some(bucket) = bucket_key(&new_ip) else {
+            failure = "WARP returned an address that is not a valid IP address.".to_owned();
+            continue;
+        };
+        if visited.contains(&bucket) {
+            step_text(step, "WARP registered an address in a bucket that was already checked; trying again…");
+            continue;
+        }
+        if let Some(reason) = ledger.bucket_cooling_reason(&bucket, ledger_now_ms()) {
+            visited.insert(bucket.clone());
+            step_text(step, format!("WARP registered bucket {bucket}, which is {reason}; trying again…"));
+            continue;
+        }
+        visited.insert(bucket.clone());
+        probed += 1;
         step_text(step, format!("New address {new_ip} — checking free usage…"));
-        match usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line)) {
+        let verdict = usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line));
+        last_verdict = Some(verdict);
+        let now = ledger_now_ms();
+        match verdict {
             Usage::Works => {
-                match purge_free_identity() {
-                    Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
-                    Ok(false) => step_text(step, "No saved free sign-in found to clear."),
-                    Err(err) => step_text(step, format!("Note: could not clear the saved free sign-in ({err}). Rotation still applied.")),
+                ledger.mark_works(&bucket, now);
+                super::save_ledger(&ledger);
+                step_text(step, "Free usage works on this WARP address.");
+                match super::swap_gateway_upstream(super::warp_upstream(port)) {
+                    Ok(_) => {
+                        let remaining = super::drain_gateway_after_rotation(2_500);
+                        if remaining > 0 {
+                            step_text(
+                                step,
+                                format!(
+                                    "{remaining} open connection(s) are finishing on the previous exit; new requests use the new WARP address."
+                                ),
+                            );
+                        }
+                        match purge_free_identity() {
+                            Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
+                            Ok(false) => step_text(step, "No saved free sign-in found to clear."),
+                            Err(err) => step_text(
+                                step,
+                                format!("Note: could not clear the saved free sign-in ({err}). Rotation still applied."),
+                            ),
+                        }
+                        return Outcome {
+                            ok: true,
+                            summary: format!("New egress address {new_ip} (was {was}); free usage works on this address."),
+                            report: Some(collect_report(Some(&cli), port)),
+                            restart_engine: false,
+                            enable_routing: false,
+                            trusted_changed: trusted,
+                            wireguard: None,
+                        };
+                    }
+                    Err(err) => {
+                        failure = format!(
+                            "Free usage works on {new_ip}, but the local gateway could not switch to it: {}",
+                            sentence(&err)
+                        );
+                        extra = String::new();
+                        break;
+                    }
                 }
-                return Outcome {
-                    ok: true,
-                    summary: format!("New egress address {new_ip} (was {was}); free usage works on this address."),
-                    report: Some(collect_report(Some(&cli), port)),
-                    restart_engine: true,
-                    enable_routing: false,
-                    trusted_changed: trusted,
-                    wireguard: None,
-                };
             }
-            Usage::Limited => {
-                before = new_ip;
+            Usage::QuotaLimited => {
+                any_quota = true;
+                ledger.mark_quota(&bucket, now);
                 failure = "Every new address was still rate-limited for free usage.".to_owned();
                 extra = usage_probe::QUOTA_GUIDANCE.to_owned();
                 step_text(step, "Free usage is still limited on this address.");
             }
+            Usage::IpBlocked => {
+                any_ip_blocked = true;
+                ledger.mark_ip_blocked(&bucket, now);
+                failure = "Every new address was blocked by an IP-reputation check.".to_owned();
+                extra = usage_probe::IP_BLOCK_GUIDANCE.to_owned();
+                step_text(step, "This address is blocked by an IP-reputation check.");
+            }
+            Usage::NonIpRefusal => {
+                failure = "The provider refused free usage for a non-IP reason; rotation stopped.".to_owned();
+                extra = usage_probe::NON_IP_GUIDANCE.to_owned();
+                step_text(step, "The provider refused free usage for a non-IP reason; rotation stopped.");
+                break;
+            }
             Usage::Unverified => {
-                before = new_ip;
                 failure = "Free usage could not be verified on the new address with the bundled CLI.".to_owned();
                 extra = WARP_TUNNEL_GUIDANCE.to_owned();
                 step_text(step, "Free usage could not be verified on this address.");
             }
         }
     }
+    super::save_ledger(&ledger);
+    if probed > 0
+        && matches!(last_verdict, Some(Usage::QuotaLimited | Usage::IpBlocked))
+    {
+        if any_quota && any_ip_blocked {
+            failure = "Every new address was rate-limited or blocked for free usage.".to_owned();
+            extra = usage_probe::QUOTA_GUIDANCE.to_owned();
+        } else if any_ip_blocked {
+            failure = "Every new address was blocked by an IP-reputation check.".to_owned();
+            extra = usage_probe::IP_BLOCK_GUIDANCE.to_owned();
+        } else {
+            failure = "Every new address was still rate-limited for free usage.".to_owned();
+            extra = usage_probe::QUOTA_GUIDANCE.to_owned();
+        }
+    }
     // A failed rotation may have left WARP disconnected or without a healthy tunnel. Restore a
-    // working proxy so routing keeps going; the next automatic attempt can rotate again.
+    // working proxy and bump the gateway generation so connections opened on an earlier exit are
+    // reaped once idle; the next automatic attempt can rotate again.
     step_text(step, "Rotation failed — restoring the WARP proxy…");
-    let _ = restore_warp_route(&cli, port);
+    let restored_port = restore_warp_route(&cli, port).unwrap_or(port);
+    let _ = super::swap_gateway_upstream(super::warp_upstream(restored_port));
     let trusted_changed = keep_or_restore_trusted(&cli, trusted, prefs.enabled);
-    let report = collect_report(Some(&cli), port);
+    let report = collect_report(Some(&cli), restored_port);
     if extra.is_empty() && !report.tunnel_ok {
         extra = WARP_TUNNEL_GUIDANCE.to_owned();
     }
@@ -1800,21 +2010,21 @@ pub(crate) fn wait_new_address_any(route: Route, before: &str, budget: Duration)
 fn verify_complete_changed(route: Route, before: &str, budget: Duration, max_each: Duration) -> Verdict {
     let deadline = Instant::now() + budget;
     let mut trace = Trace::default();
-    let mut detail = String::new();
+    let mut detail;
     loop {
         match probe_route(route.clone(), deadline, max_each) {
             Ok(found) => {
                 if found.is_complete() && (before.is_empty() || found.ip != before) {
                     return Verdict { trace: found, detail: String::new() };
                 }
-                if found.is_complete() {
-                    detail = format!(
+                detail = if found.is_complete() {
+                    format!(
                         "Traffic still leaves from the previous address ({}), so the new route is not carrying it.",
                         found.ip
-                    );
+                    )
                 } else {
-                    detail = "The route probe reply was incomplete.".into();
-                }
+                    "The route probe reply was incomplete.".to_owned()
+                };
                 trace = found;
             }
             Err(err) => detail = sentence(&err),
@@ -2013,37 +2223,51 @@ fn wait_wg_ready(tunnel: &str, timeout: Duration) -> bool {
     }
 }
 
+fn proxy_report_light(prefs: &Prefs) -> Report {
+    Report {
+        backend: "proxy".into(),
+        mode: super::proxy_mode_label_for(prefs, None),
+        ..Report::default()
+    }
+}
+
 fn proxy_report(prefs: &Prefs) -> Report {
-    let mut report = Report { backend: "proxy".into(), mode: "Proxy".into(), ..Report::default() };
-    match ProxySpec::parse(&prefs.proxy) {
+    let mut report = proxy_report_light(prefs);
+    let active = match prefs.active_proxy() {
+        Ok(active) => active,
         Err(err) => {
             report.detail = sentence(&err);
+            return report;
         }
-        Ok(spec) => {
-            report.mode = format!("Proxy · {}", spec.redacted());
-            let route = if spec.is_socks() {
-                match super::ensure_socks_proxy_bridge(&spec) {
-                    Ok(port) => Route::Proxy(port),
-                    Err(err) => {
-                        report.detail = sentence(&err);
-                        return report;
-                    }
-                }
-            } else {
-                Route::Url(spec.url())
-            };
-            match probe_route(route, Instant::now() + Duration::from_secs(6), Duration::from_secs(3)) {
-                Ok(trace) => {
-                    report.connected = trace.is_complete();
-                    report.ip = trace.ip;
-                    report.warp = trace.warp;
-                    if !report.connected {
-                        report.detail = "The proxy replied without a complete Cloudflare trace.".into();
-                    }
-                }
-                Err(err) => report.detail = sentence(&err),
+    };
+    report.mode = super::proxy_mode_label_for(prefs, Some(&active));
+    let spec = match ProxySpec::parse(&active) {
+        Ok(spec) => spec,
+        Err(err) => {
+            report.detail = sentence(&err);
+            return report;
+        }
+    };
+    // A short-lived gateway handles HTTP, HTTPS and SOCKS proxies (including remote DNS) the same
+    // way the engine's stable gateway does, and is shut down when this probe returns.
+    let gateway = match wazi_egress::gateway::Gateway::start() {
+        Ok(gateway) => gateway,
+        Err(err) => {
+            report.detail = sentence(&err);
+            return report;
+        }
+    };
+    gateway.set_upstream(spec);
+    match probe_route(Route::Proxy(gateway.port()), Instant::now() + Duration::from_secs(6), Duration::from_secs(3)) {
+        Ok(trace) => {
+            report.connected = trace.is_complete();
+            report.ip = trace.ip;
+            report.warp = trace.warp;
+            if !report.connected {
+                report.detail = "The proxy replied without a complete Cloudflare trace.".into();
             }
         }
+        Err(err) => report.detail = sentence(&err),
     }
     report
 }
@@ -2066,14 +2290,15 @@ fn tor_report(prefs: &Prefs) -> Report {
         );
         return report;
     }
-    let bridge_port = match super::ensure_tor_bridge(prefs.tor_port) {
-        Ok(port) => port,
+    let gateway = match wazi_egress::gateway::Gateway::start() {
+        Ok(gateway) => gateway,
         Err(err) => {
             report.detail = sentence(&err);
             return report;
         }
     };
-    match probe_route(Route::Proxy(bridge_port), Instant::now() + Duration::from_secs(10), Duration::from_secs(4)) {
+    gateway.set_upstream(super::tor_upstream(prefs.tor_port));
+    match probe_route(Route::Proxy(gateway.port()), Instant::now() + Duration::from_secs(10), Duration::from_secs(4)) {
         Ok(trace) => {
             report.connected = trace.is_complete();
             report.ip = trace.ip;
@@ -2133,7 +2358,11 @@ fn wireguard_report(prefs: &Prefs) -> Report {
 
 fn proxy_status(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
     step_text(step, "Checking the proxy status…");
-    let report = proxy_report(prefs);
+    // Resolve and persist the active candidate first so a template pool keeps one session token
+    // between the status probe and the engine gateway.
+    let mut working = prefs.clone();
+    let _ = working.ensure_proxy_active();
+    let report = proxy_report(&working);
     let ok = report.detail.is_empty() || report.connected;
     Outcome {
         ok,
@@ -2177,40 +2406,71 @@ fn wireguard_status(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
 }
 
 fn proxy_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
-    let spec = match ProxySpec::parse(&prefs.proxy) {
+    let mut working = prefs.clone();
+    let active = match working.ensure_proxy_active() {
+        Ok(active) => active,
+        Err(err) => {
+            return fail_outcome(
+                format!("Routing was not turned on. {}", sentence(&err)),
+                Some(proxy_report_light(&working)),
+            );
+        }
+    };
+    let spec = match ProxySpec::parse(&active) {
         Ok(spec) => spec,
         Err(err) => {
             return fail_outcome(
                 format!("Routing was not turned on. {}", sentence(&err)),
-                Some(proxy_report(prefs)),
+                Some(proxy_report_light(&working)),
             );
         }
     };
-    let route = if spec.is_socks() {
-        step_text(step, format!("Starting the local bridge to {}…", spec.redacted()));
-        match super::ensure_socks_proxy_bridge(&spec) {
-            Ok(port) => Route::Proxy(port),
-            Err(err) => {
-                return fail_outcome(
-                    format!("Routing was not turned on. {}", sentence(&err)),
-                    Some(proxy_report(prefs)),
-                );
-            }
+    // Verify on a short-lived test gateway first. The engine's stable gateway is only started or
+    // switched to this proxy after the route is confirmed, so a failed enable leaves any
+    // existing route untouched.
+    step_text(step, format!("Testing the route through {}…", spec.redacted()));
+    let test_gateway = match wazi_egress::gateway::Gateway::start() {
+        Ok(gateway) => gateway,
+        Err(err) => {
+            return fail_outcome(
+                format!("Routing was not turned on. {}", sentence(&err)),
+                Some(proxy_report_light(&working)),
+            );
         }
-    } else {
-        Route::Url(spec.url())
     };
-    step_text(step, format!("Checking the route through {}…", spec.redacted()));
-    let verdict = verify_route_any(route, Duration::from_secs(22), PROBE_TIMEOUT);
+    test_gateway.set_upstream(spec.clone());
+    let verdict = verify_route_any(Route::Proxy(test_gateway.port()), Duration::from_secs(22), PROBE_TIMEOUT);
     let mut report = Report {
         backend: "proxy".into(),
-        mode: format!("Proxy · {}", spec.redacted()),
+        mode: super::proxy_mode_label_for(&working, Some(&active)),
         ..Report::default()
     };
     report.ip = verdict.trace.ip.clone();
     report.warp = verdict.trace.warp.clone();
     if verdict.complete_ok() {
         report.connected = true;
+        // Promote: start or switch the stable gateway to the verified proxy only now.
+        if let Err(err) = super::ensure_gateway(spec.clone()) {
+            report.connected = false;
+            report.detail = sentence(&err);
+            return fail_outcome(
+                format!(
+                    "Routing was not turned on. The proxy passed its check, but the local gateway could not start: {}",
+                    report.detail
+                ),
+                Some(report),
+            );
+        }
+        drop(test_gateway);
+        // Enabling checks the transport only (no CLI probe), so it marks the candidate healthy and
+        // records the bucket as seen but never claims the bucket's quota was verified as working.
+        let mut ledger = super::load_ledger();
+        let now = ledger_now_ms();
+        ledger.mark_candidate_ok(&candidate_key(&active));
+        if let Some(bucket) = bucket_key(&verdict.trace.ip) {
+            ledger.mark_seen(&bucket, now);
+        }
+        super::save_ledger(&ledger);
         return Outcome {
             ok: true,
             summary: format!("Routing on. Traffic is going through {} ({}).", spec.redacted(), verdict.trace.ip),
@@ -2221,6 +2481,10 @@ fn proxy_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             wireguard: None,
         };
     }
+    drop(test_gateway);
+    let mut ledger = super::load_ledger();
+    ledger.mark_candidate_failure(&candidate_key(&active), ledger_now_ms());
+    super::save_ledger(&ledger);
     report.detail = if verdict.detail.is_empty() {
         "The proxy did not return a complete Cloudflare trace.".into()
     } else {
@@ -2242,9 +2506,11 @@ fn tor_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             Some(tor_report_light(prefs)),
         );
     }
-    step_text(step, format!("Starting the local bridge to Tor on 127.0.0.1:{port}…"));
-    let bridge_port = match super::ensure_tor_bridge(port) {
-        Ok(port) => port,
+    // Verify on a short-lived test gateway first, so the engine's stable gateway is only started
+    // or switched to Tor after the route is confirmed.
+    step_text(step, format!("Testing the route to Tor on 127.0.0.1:{port}…"));
+    let test_gateway = match wazi_egress::gateway::Gateway::start() {
+        Ok(gateway) => gateway,
         Err(err) => {
             return fail_outcome(
                 format!("Routing was not turned on. {}", sentence(&err)),
@@ -2252,13 +2518,26 @@ fn tor_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             );
         }
     };
+    test_gateway.set_upstream(super::tor_upstream(port));
     step_text(step, "Checking the route through Tor…");
-    let verdict = verify_route_any(Route::Proxy(bridge_port), Duration::from_secs(24), PROBE_TIMEOUT);
+    let verdict = verify_route_any(Route::Proxy(test_gateway.port()), Duration::from_secs(24), PROBE_TIMEOUT);
     let mut report = tor_report_light(prefs);
     report.ip = verdict.trace.ip.clone();
     report.warp = verdict.trace.warp.clone();
     if verdict.complete_ok() {
         report.connected = true;
+        if let Err(err) = super::ensure_gateway(super::tor_upstream(port)) {
+            report.connected = false;
+            report.detail = sentence(&err);
+            return fail_outcome(
+                format!(
+                    "Routing was not turned on. Tor answered, but the local gateway could not start: {}",
+                    report.detail
+                ),
+                Some(report),
+            );
+        }
+        drop(test_gateway);
         return Outcome {
             ok: true,
             summary: format!("Routing on. Traffic is going through Tor ({}).", verdict.trace.ip),
@@ -2269,6 +2548,7 @@ fn tor_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             wireguard: None,
         };
     }
+    drop(test_gateway);
     report.detail = if verdict.detail.is_empty() {
         "Tor did not return a complete Cloudflare trace.".into()
     } else {
@@ -2280,142 +2560,11 @@ fn tor_enable(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
     )
 }
 
-fn tor_control_port(socks_port: u16) -> u16 {
+pub(crate) fn tor_control_port(socks_port: u16) -> u16 {
     match socks_port {
         9050 => 9051,
         9150 => 9151,
         other => other.saturating_add(1),
-    }
-}
-
-fn tor_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
-    let now = rotation_guard::now_ms();
-    if let Some(cd) = rotation_guard::active(now) {
-        return fail_outcome(rotation_guard::wait_message(&cd, now), Some(tor_report_light(prefs)));
-    }
-    if !super::address_listening("127.0.0.1", prefs.tor_port) {
-        return fail_outcome(
-            format!("Tor is not listening on 127.0.0.1:{}. Start Tor first.", prefs.tor_port),
-            Some(tor_report_light(prefs)),
-        );
-    }
-    let bridge_port = match super::ensure_tor_bridge(prefs.tor_port) {
-        Ok(port) => port,
-        Err(err) => return fail_outcome(err, Some(tor_report_light(prefs))),
-    };
-    let control_port = tor_control_port(prefs.tor_port);
-    if !super::address_listening("127.0.0.1", control_port) {
-        return fail_outcome(
-            format!(
-                "Tor's control port 127.0.0.1:{control_port} is not open, so the exit address cannot be rotated. Enable ControlPort {control_port} in torrc (with cookie authentication or a control password in egress.json) and try again."
-            ),
-            Some(tor_report_light(prefs)),
-        );
-    }
-    let Some(probe) = usage_probe::probe_binary() else {
-        return fail_outcome(
-            "The bundled OpenCode CLI was not found, so free usage could not be verified. Rotation was not attempted.",
-            Some(tor_report_light(prefs)),
-        );
-    };
-    let route = Route::Proxy(bridge_port);
-    step_text(step, "Checking the current Tor exit address and free usage…");
-    let mut before = match probe_route(route.clone(), Instant::now() + Duration::from_secs(10), Duration::from_secs(4)) {
-        Ok(trace) if trace.is_complete() => trace.ip,
-        _ => String::new(),
-    };
-    if usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line)) == Usage::Works {
-        let _ = purge_free_identity();
-        let mut report = tor_report_light(prefs);
-        report.connected = true;
-        report.ip = before.clone();
-        return Outcome {
-            ok: true,
-            summary: format!(
-                "Free usage already works on the current Tor exit address{}. No rotation was needed.",
-                if before.is_empty() { String::new() } else { format!(" ({before})") }
-            ),
-            report: Some(report),
-            restart_engine: false,
-            enable_routing: false,
-            trusted_changed: 0,
-            wireguard: None,
-        };
-    }
-    let mut failure = "Tor did not switch to a new exit address.".to_owned();
-    let mut extra = String::new();
-    for attempt in 1..=3u32 {
-        if attempt > 1 {
-            sleep_ms(2_000);
-        }
-        step_text(step, format!("Requesting a new Tor circuit (attempt {attempt} of 3)…"));
-        if let Err(err) = wazi_egress::tor::newnym(control_port, &prefs.tor_password) {
-            failure = format!("Tor did not accept the circuit reset: {err}");
-            step_text(step, "Tor's control port did not accept the circuit reset.");
-            break;
-        }
-        sleep_ms(1_500);
-        step_text(step, "Waiting for a new exit address…");
-        let trace = match wait_new_address_any(route.clone(), &before, Duration::from_secs(24)) {
-            Ok(trace) => trace,
-            Err(reason) => {
-                failure = format!("Tor rotated, but a new address could not be confirmed: {reason}");
-                step_text(step, "The exit address did not change.");
-                continue;
-            }
-        };
-        let new_ip = trace.ip.clone();
-        let was = if before.is_empty() { "unknown".to_owned() } else { before.clone() };
-        step_text(step, format!("New Tor exit address {new_ip} — checking free usage…"));
-        match usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line)) {
-            Usage::Works => {
-                match purge_free_identity() {
-                    Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
-                    Ok(false) => step_text(step, "No saved free sign-in found to clear."),
-                    Err(err) => step_text(
-                        step,
-                        format!("Note: could not clear the saved free sign-in ({err}). Rotation still applied."),
-                    ),
-                }
-                let mut report = tor_report_light(prefs);
-                report.connected = true;
-                report.ip = trace.ip.clone();
-                report.warp = trace.warp.clone();
-                return Outcome {
-                    ok: true,
-                    summary: format!("New Tor exit address {new_ip} (was {was}); free usage works on this address."),
-                    report: Some(report),
-                    restart_engine: true,
-                    enable_routing: false,
-                    trusted_changed: 0,
-                    wireguard: None,
-                };
-            }
-            Usage::Limited => {
-                before = new_ip;
-                failure = "Every new Tor exit address was still rate-limited for free usage.".to_owned();
-                extra = usage_probe::QUOTA_GUIDANCE.to_owned();
-                step_text(step, "Free usage is still limited on this exit address.");
-            }
-            Usage::Unverified => {
-                before = new_ip;
-                failure = "Free usage could not be verified on the new Tor exit address with the bundled CLI.".to_owned();
-                extra = "Check that Tor can reach the internet and that the bundled CLI works, then try again.".to_owned();
-                step_text(step, "Free usage could not be verified on this exit address.");
-            }
-        }
-    }
-    let mut report = tor_report_light(prefs);
-    report.ip = before;
-    report.detail = failure.clone();
-    Outcome {
-        ok: false,
-        summary: with_guidance(&failure, &extra),
-        report: Some(report),
-        restart_engine: false,
-        enable_routing: false,
-        trusted_changed: 0,
-        wireguard: None,
     }
 }
 
@@ -2577,14 +2726,7 @@ fn light_report(prefs: &Prefs, tunnel_hint: Option<&str>) -> Report {
             let cli = resolve_cli();
             base_report(cli.as_deref(), prefs.port)
         }
-        Backend::Proxy => Report {
-            backend: "proxy".into(),
-            mode: match ProxySpec::parse(&prefs.proxy) {
-                Ok(spec) => format!("Proxy · {}", spec.redacted()),
-                Err(_) => "Proxy".into(),
-            },
-            ..Report::default()
-        },
+        Backend::Proxy => proxy_report_light(prefs),
         Backend::Tor => tor_report_light(prefs),
         Backend::WireGuard => {
             let tunnel = tunnel_hint.unwrap_or_else(|| {
@@ -2633,7 +2775,7 @@ fn job_deactivate(
             Err(err) => failures.push(err),
         }
     }
-    super::stop_bridges();
+    super::stop_gateway();
     let report = light_report(prefs, removed_tunnel.as_deref());
     let mut summary = "Routing off.".to_owned();
     if failures.is_empty() {
@@ -2680,19 +2822,14 @@ pub(crate) fn egress_alive(prefs: &Prefs) -> bool {
                 _ => false,
             }
         }
-        Backend::Proxy => match ProxySpec::parse(&prefs.proxy) {
-            Ok(spec) if spec.is_http() => super::address_listening(&spec.host, spec.port),
-            Ok(spec) if spec.is_socks() => super::ensure_socks_proxy_bridge(&spec)
-                .map(|port| super::proxy_listening(port) && super::address_listening(&spec.host, spec.port))
-                .unwrap_or(false),
-            _ => false,
+        Backend::Proxy => match prefs.active_proxy() {
+            Ok(active) => match ProxySpec::parse(&active) {
+                Ok(spec) => super::address_listening(&spec.host, spec.port),
+                Err(_) => false,
+            },
+            Err(_) => false,
         },
-        Backend::Tor => {
-            super::address_listening("127.0.0.1", prefs.tor_port)
-                && super::ensure_tor_bridge(prefs.tor_port)
-                    .map(super::proxy_listening)
-                    .unwrap_or(false)
-        }
+        Backend::Tor => super::address_listening("127.0.0.1", prefs.tor_port),
         Backend::WireGuard => {
             let tunnel = if prefs.wg_tunnel.trim().is_empty() {
                 match wg_config_summary(prefs) {

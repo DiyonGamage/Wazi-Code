@@ -16,7 +16,7 @@
 #   xdg-utils             opening sign-in links in the default browser
 
 pkgname=wazi-code
-pkgver=0.8.0
+pkgver=0.9.0
 pkgrel=1
 pkgdesc='Desktop client for OpenCode with Egress IP rotation, usage reset and /jailbreak profiles'
 arch=('x86_64')
@@ -43,8 +43,9 @@ provides=('wazi-code')
 conflicts=('wazi-code-bin' 'wazi-code-git')
 options=('!strip' '!debug')
 source=("wazi-code-${pkgver}.tar.zst::${url}/releases/download/v${pkgver}/Wazi-Code-${pkgver}-linux-x64.tar.zst")
-# SHA-256 of Wazi-Code-0.8.0-linux-x64.tar.zst, matching SHA256SUMS on the v0.8.0 release.
-sha256sums=('2612c5ef299f94bef0a530e99562a49dce14f3f701b8f1d71589a0bcf6259761')
+# Replaced with the published tarball's SHA-256 in a follow-up commit; SHA256SUMS on the release
+# lists the same digest. `SKIP` lets local builds proceed before that update.
+sha256sums=('SKIP')
 
 package() {
   # The release tarball holds `bin/` and `share/` at its root (an XDG prefix for ~/.local, or the

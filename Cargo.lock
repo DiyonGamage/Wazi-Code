@@ -7143,6 +7143,11 @@ dependencies = [
 [[package]]
 name = "wazi-egress"
 version = "0.1.0"
+dependencies = [
+ "net-trust",
+ "rustls",
+ "serde_json",
+]
 
 [[package]]
 name = "web-sys"

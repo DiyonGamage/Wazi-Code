@@ -4,7 +4,11 @@
 //! before it is turned on.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod gateway_registry;
+#[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(not(target_arch = "wasm32"))]
+mod rotate;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 
@@ -13,8 +17,21 @@ use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use gateway_registry::{
+    drain_gateway_after_rotation, ensure_gateway, gateway_status, stop_gateway,
+    swap_gateway_upstream, tor_upstream, warp_upstream,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use rotate::{CurrentAction, RotationResult, current_action, rotate_proxy_pool, rotate_tor};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use wazi_egress::ledger::Ledger;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use wazi_egress::pool::{ProxyPool, new_session_token};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wazi_egress::proxy::ProxySpec;
 
@@ -77,8 +94,14 @@ pub(crate) struct Prefs {
     pub(crate) port: u16,
     pub(crate) trusted_restore: u8,
     pub(crate) backend: Backend,
-    /// User-supplied HTTP(S)/SOCKS proxy URL (may contain credentials; never print it raw).
+    /// Proxy Pool text: one HTTP(S)/SOCKS proxy URL (a static proxy), one URL per line, or a URL
+    /// template containing `{session}` for sticky rotating exits. May contain credentials;
+    /// never print it raw.
     pub(crate) proxy: String,
+    /// Resolved active candidate for the Proxy backend (the selected list entry, or a template
+    /// rendered with its generated session token). Persisted so the engine and the Reset usage
+    /// worker keep using the same exit across relaunches. May contain credentials; never log it.
+    pub(crate) proxy_active: String,
     /// System Tor SOCKS port (default 9050).
     pub(crate) tor_port: u16,
     /// Tor control port password, if any (never print it).
@@ -98,6 +121,7 @@ impl Default for Prefs {
             trusted_restore: 0,
             backend: Backend::Warp,
             proxy: String::new(),
+            proxy_active: String::new(),
             tor_port: 9050,
             tor_password: String::new(),
             wg_config: String::new(),
@@ -144,6 +168,9 @@ pub(crate) fn load_prefs() -> Prefs {
     if let Some(proxy) = value["proxy"].as_str() {
         prefs.proxy = proxy.to_owned();
     }
+    if let Some(active) = value["proxyActive"].as_str() {
+        prefs.proxy_active = active.to_owned();
+    }
     if let Some(port) = value["torPort"].as_u64()
         && (1..=65535).contains(&port)
     {
@@ -187,18 +214,174 @@ fn save_prefs(prefs: &Prefs) {
         "trustedRestore": trusted_restore_json(prefs.trusted_restore),
         "backend": prefs.backend.key(),
         "proxy": prefs.proxy,
+        "proxyActive": prefs.proxy_active,
         "torPort": prefs.tor_port,
         "torPassword": prefs.tor_password,
         "wireguardConfig": prefs.wg_config,
         "wireguardTunnel": prefs.wg_tunnel,
         "wireguardStarted": prefs.wg_started,
     });
-    let _ = std::fs::write(path, body.to_string());
+    let body = body.to_string();
+    // Write a sibling temp file and rename it into place so a concurrent reader (the engine
+    // environment builder, the Reset usage worker or the watchdog) never sees a partial file.
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::write(&path, body);
+}
+
+/// Path of the persistent egress-bucket/candidate ledger, beside `egress.json`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ledger_path() -> Option<PathBuf> {
+    prefs_path().map(|path| path.with_file_name("egress-ledger.json"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn load_ledger() -> Ledger {
+    ledger_path().map(|path| Ledger::load(&path)).unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_ledger(ledger: &Ledger) {
+    if let Some(path) = ledger_path() {
+        let _ = ledger.save(&path);
+    }
+}
+
+/// Persists the promoted Proxy Pool candidate without touching any other pref.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_proxy_active(active: &str) {
+    let mut prefs = load_prefs();
+    if prefs.proxy_active != active {
+        prefs.proxy_active = active.to_owned();
+        save_prefs(&prefs);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Prefs {
+    /// The Proxy Pool configured by the user (a single static proxy is a one-entry pool).
+    pub(crate) fn pool(&self) -> Result<ProxyPool, String> {
+        ProxyPool::parse(&self.proxy)
+    }
+
+    /// Whether this backend supports exit rotation: the Proxy Pool (several entries or a
+    /// `{session}` template), Tor, and optionally Cloudflare WARP. A single static proxy and
+    /// WireGuard are not rotated by Wazi.
+    pub(crate) fn rotatable(&self) -> bool {
+        match self.backend {
+            Backend::Warp | Backend::Tor => true,
+            Backend::Proxy => self.pool().map(|pool| pool.rotatable()).unwrap_or(false),
+            Backend::WireGuard => false,
+        }
+    }
+
+    /// Whether the in-app Egress router owns automatic rotation for this configuration. The
+    /// Reset usage worker must not run its own automatic reset loop in that case.
+    pub(crate) fn owns_auto_rotation(&self) -> bool {
+        self.enabled && self.auto && self.rotatable()
+    }
+
+    /// The persisted active candidate when it still belongs to this pool.
+    pub(crate) fn persisted_proxy_active(&self) -> Option<String> {
+        let pool = self.pool().ok()?;
+        let active = self.proxy_active.trim();
+        pool.accepts(active).then(|| active.to_owned())
+    }
+
+    /// The active pool candidate: the persisted one when it still belongs to the pool, otherwise
+    /// the first entry (templates get a fresh `{session}` token).
+    pub(crate) fn active_proxy(&self) -> Result<String, String> {
+        let pool = self.pool()?;
+        let active = pool.initial(Some(self.proxy_active.as_str()), &new_session_token());
+        if active.is_empty() {
+            Err(
+                "Enter a proxy URL, or one proxy per line / a URL template containing {session} for a rotating pool."
+                    .into(),
+            )
+        } else {
+            Ok(active)
+        }
+    }
+
+    /// Like [`Self::active_proxy`], and persists the resolved candidate when it was missing or
+    /// stale so a template's session token stays stable across engine spawns and relaunches.
+    pub(crate) fn ensure_proxy_active(&mut self) -> Result<String, String> {
+        let active = self.active_proxy()?;
+        if self.proxy_active != active {
+            self.proxy_active = active.clone();
+            save_prefs(self);
+        }
+        Ok(active)
+    }
+
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn redacted_proxy(url: &str) -> String {
+    ProxySpec::parse(url)
+        .map(|spec| spec.redacted())
+        .unwrap_or_else(|_| "(invalid proxy URL)".to_owned())
+}
+
+/// Credential-safe label for the Proxy backend, describing the pool shape and the active
+/// candidate when one is known.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn proxy_mode_label_for(prefs: &Prefs, active: Option<&str>) -> String {
+    let Ok(pool) = prefs.pool() else { return "Proxy".into() };
+    let shape = if pool.has_template() {
+        "Proxy pool (sticky template)"
+    } else if pool.len() > 1 {
+        "Proxy pool"
+    } else {
+        "Proxy"
+    };
+    let chosen = active
+        .map(str::trim)
+        .filter(|candidate| pool.accepts(candidate))
+        .map(str::to_owned)
+        .or_else(|| prefs.persisted_proxy_active());
+    match chosen {
+        Some(candidate) => format!("{shape} · {}", redacted_proxy(&candidate)),
+        None if pool.has_template() => format!("{shape} · new session"),
+        None => format!("{shape} · {}", redacted_proxy(&pool.initial(None, ""))),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn proxy_mode_label(prefs: &Prefs) -> String {
+    proxy_mode_label_for(prefs, None)
+}
+
+/// Tor's control protocol allows one NEWNYM every 10 seconds; quicker requests are ignored, so
+/// requests are spaced out here instead of burning rotation attempts on a circuit that never
+/// changed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn tor_newnym(control_port: u16, password: &str) -> Result<(), String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    const MIN_INTERVAL: Duration = Duration::from_secs(10);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if let Ok(mut guard) = LAST.lock() {
+        if let Some(last) = *guard {
+            let elapsed = last.elapsed();
+            if elapsed < MIN_INTERVAL {
+                std::thread::sleep(MIN_INTERVAL - elapsed);
+            }
+        }
+        // Record the attempt before sending: Tor rate-limits requests, not successes.
+        *guard = Some(Instant::now());
+    }
+    wazi_egress::tor::newnym(control_port, password)
 }
 
 /// Turns Egress routing on and records the WARP proxy port plus any trusted-network toggles Wazi
 /// switched off for WARP. Used after a verified Reset usage in proxy mode so the relaunched app's
-/// engine keeps using the rotated WARP address.
+/// engine keeps using the rotated WARP address. Only the WARP backend is enabled here.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn enable_routing_pref(port: u16, trusted_mask: u8) {
     let mut prefs = load_prefs();
@@ -207,6 +390,20 @@ pub(crate) fn enable_routing_pref(port: u16, trusted_mask: u8) {
     prefs.port = port;
     prefs.trusted_restore |= trusted_mask;
     save_prefs(&prefs);
+}
+
+/// Turns Egress routing on for the backend already stored in `egress.json` after a verified
+/// Reset usage on Tor or a Proxy Pool, without changing its configuration or active candidate.
+/// Returns `true` when routing was off and is now on.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn enable_routing_keep_backend() -> bool {
+    let mut prefs = load_prefs();
+    if prefs.enabled {
+        return false;
+    }
+    prefs.enabled = true;
+    save_prefs(&prefs);
+    true
 }
 
 /// Remembers trusted-network toggles Wazi switched off so they can still be restored when routing
@@ -262,74 +459,13 @@ pub(crate) fn egress_port() -> u16 {
     load_prefs().port
 }
 
-/// Loopback bridge registry: at most one HTTP->SOCKS5 bridge for the active SOCKS/Tor backend.
-#[cfg(not(target_arch = "wasm32"))]
-struct BridgeEntry {
-    key: String,
-    bridge: wazi_egress::bridge::SocksBridge,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-static SOCKS_BRIDGE: std::sync::Mutex<Option<BridgeEntry>> = std::sync::Mutex::new(None);
-
-#[cfg(not(target_arch = "wasm32"))]
-fn ensure_bridge(
-    key: &str,
-    host: &str,
-    port: u16,
-    username: Option<&str>,
-    password: Option<&str>,
-) -> Result<u16, String> {
-    let mut guard = SOCKS_BRIDGE
-        .lock()
-        .map_err(|_| "The local egress bridge is unavailable.".to_owned())?;
-    if let Some(entry) = guard.as_ref()
-        && entry.key == key
-        && entry.bridge.is_running()
-    {
-        return Ok(entry.bridge.port());
-    }
-    *guard = None;
-    let bridge = wazi_egress::bridge::SocksBridge::start(host, port, username, password)?;
-    let bridge_port = bridge.port();
-    *guard = Some(BridgeEntry { key: key.to_owned(), bridge });
-    Ok(bridge_port)
-}
-
-/// Ensures the loopback bridge forwarding plain HTTP and CONNECT through a SOCKS5 proxy.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn ensure_socks_proxy_bridge(spec: &ProxySpec) -> Result<u16, String> {
-    // The key is compared in memory only and never logged or persisted.
-    let key = format!(
-        "socks|{}|{}|{}|{}",
-        spec.host,
-        spec.port,
-        spec.username.as_deref().unwrap_or(""),
-        spec.password.as_deref().unwrap_or("")
-    );
-    ensure_bridge(&key, &spec.host, spec.port, spec.username.as_deref(), spec.password.as_deref())
-}
-
-/// Ensures the loopback bridge forwarding to a system Tor SOCKS listener on `127.0.0.1:port`.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn ensure_tor_bridge(port: u16) -> Result<u16, String> {
-    ensure_bridge(&format!("tor|127.0.0.1|{port}"), "127.0.0.1", port, None, None)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn stop_bridges() {
-    if let Ok(mut guard) = SOCKS_BRIDGE.lock() {
-        *guard = None;
-    }
-}
-
 /// Shared WARP / route / identity helpers used by the Reset usage worker and the UI.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use worker::{
-    Route, Trace, Verdict, WARP_TUNNEL_GUIDANCE, WarpMode, configure_proxy_retry, connect_warp,
+    Route, Trace, WARP_TUNNEL_GUIDANCE, WarpMode, configure_proxy_retry, connect_warp,
     current_route, ensure_proxy, fresh_registration, install_warp, probe_route, purge_free_identity,
-    repair_warp_route, resolve_cli, restore_trusted_warp, restore_warp_route, unblock_trusted_warp,
-    verify_route, wait_new_address, wait_new_address_any, warp_connected, warp_managed, warp_mode,
+    repair_warp_route, resolve_cli, restore_trusted_warp, restore_warp_route, tor_control_port,
+    unblock_trusted_warp, verify_route, wait_new_address, warp_connected, warp_managed, warp_mode,
     wireguard_ready,
 };
 
@@ -407,9 +543,11 @@ fn clear_all_proxy_env(env: &mut BTreeMap<String, String>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Applies routing env vars to the engine service environment for the enabled backend. Called
-/// from `sidecar::shell_env::apply_service_overrides` at engine spawn.
+/// from `sidecar::shell_env::apply_service_overrides` at engine spawn. Every routed backend points
+/// at the stable loopback gateway, so a later rotation only swaps the gateway's upstream and the
+/// engine keeps one local proxy address.
 pub fn apply_env(env: &mut BTreeMap<String, String>) {
-    let prefs = load_prefs();
+    let mut prefs = load_prefs();
     if !prefs.enabled {
         clear_router_env(env);
         return;
@@ -417,28 +555,28 @@ pub fn apply_env(env: &mut BTreeMap<String, String>) {
     match prefs.backend {
         Backend::Warp => {
             if proxy_listening(prefs.port) {
-                set_proxy_env(env, format!("http://127.0.0.1:{}", prefs.port));
+                match ensure_gateway(warp_upstream(prefs.port)) {
+                    Ok(port) => set_proxy_env(env, format!("http://127.0.0.1:{port}")),
+                    Err(_) => clear_router_env(env),
+                }
             } else {
                 clear_router_env(env);
             }
         }
-        Backend::Proxy => match ProxySpec::parse(&prefs.proxy) {
-            Ok(spec) if spec.is_http() => {
-                if address_listening(&spec.host, spec.port) {
-                    set_proxy_env(env, spec.url());
-                } else {
-                    clear_router_env(env);
-                }
+        Backend::Proxy => {
+            // Resolve and persist the active candidate before pointing the engine's gateway at it,
+            // so a template pool's session token is the same in the engine and on disk.
+            match prefs.ensure_proxy_active().and_then(|active| ProxySpec::parse(&active)) {
+                Ok(spec) if address_listening(&spec.host, spec.port) => match ensure_gateway(spec) {
+                    Ok(port) => set_proxy_env(env, format!("http://127.0.0.1:{port}")),
+                    Err(_) => clear_router_env(env),
+                },
+                _ => clear_router_env(env),
             }
-            Ok(spec) if spec.is_socks() => match ensure_socks_proxy_bridge(&spec) {
-                Ok(port) => set_proxy_env(env, format!("http://127.0.0.1:{port}")),
-                Err(_) => clear_router_env(env),
-            },
-            _ => clear_router_env(env),
-        },
+        }
         Backend::Tor => {
             if address_listening("127.0.0.1", prefs.tor_port) {
-                match ensure_tor_bridge(prefs.tor_port) {
+                match ensure_gateway(tor_upstream(prefs.tor_port)) {
                     Ok(port) => set_proxy_env(env, format!("http://127.0.0.1:{port}")),
                     Err(_) => clear_router_env(env),
                 }

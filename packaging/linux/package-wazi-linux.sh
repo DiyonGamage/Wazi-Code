@@ -4,7 +4,7 @@
 #   packaging/linux/package-wazi-linux.sh <wazi-code-binary> <output-directory>
 #
 # Environment:
-#   OPENCODE_RUNE_VERSION    version the binary was built with (required, e.g. 0.8.0)
+#   OPENCODE_RUNE_VERSION    version the binary was built with (required, e.g. 0.9.0)
 #   WAZI_CLI_DIR             directory holding a fetched Linux `opencode-cli` and
 #                            `opencode-cli.version`; when unset, scripts/fetch-cli.mjs downloads
 #                            the pinned OpenCode CLI 2.6.3 into the package

@@ -3,7 +3,10 @@ name = "wazi-egress"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Zero-dependency egress helpers for Wazi Code: proxy URLs, a local SOCKS5 bridge, WireGuard config checks and Tor control-port rotation."
+description = "Egress helpers for Wazi Code: proxy URLs, a swappable loopback gateway, a SOCKS5 bridge, a candidate/bucket ledger, WireGuard config checks and Tor control-port rotation."
 publish = false
 
 [dependencies]
+serde_json.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+net-trust = { path = "../net-trust" }

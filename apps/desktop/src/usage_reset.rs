@@ -1,8 +1,8 @@
 //! Reset usage: closes Wazi Code, opens a small console supervisor that runs this executable's
-//! `--usage-reset-worker` mode (which rotates the Cloudflare WARP address using the Egress
-//! router's shared helpers, verifies with the bundled CLI that free usage works again, clears
-//! only the saved free-tier sign-in after verified success, and relaunches Wazi Code), then sends
-//! `continue` in the session that was open.
+//! `--usage-reset-worker` mode (which rotates the active rotatable exit — Cloudflare WARP, Tor, or
+//! the Proxy Pool — using the Egress router's shared helpers, verifies with the bundled CLI that
+//! free usage works again, clears only the saved free-tier sign-in after verified success, and
+//! relaunches Wazi Code), then sends `continue` in the session that was open.
 //!
 //! Markers live next to the app database (`crate::dirs::data()`):
 //! - `usage-reset-pending.json`: `{ "startedAt": ms, "session": id | null }` written on press.
@@ -135,12 +135,6 @@ pub struct UsageReset {
     cooldown_checked_at: i64,
 }
 
-/// `(until_ms, reason)` of an active IP-rotation cooldown, refreshed by `poll`.
-pub(crate) fn cooldown(s: &App) -> (i64, String) {
-    let slot = s.kernel.slots.get(&USAGE_RESET);
-    (slot.cooldown_until, slot.cooldown_reason.clone())
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn wall_now_ms() -> i64 {
     crate::rotation_guard::now_ms()
@@ -174,6 +168,13 @@ fn refresh_cooldown(slot: &mut UsageReset) -> bool {
         return false;
     }
     slot.cooldown_checked_at = now_ms;
+    // The shared cooldown is WARP's registration cooldown. Tor circuits and Proxy Pool exits are
+    // not subject to it, so the Reset usage control must not show a WARP wait for them.
+    if crate::wazi_router::load_prefs().backend != crate::wazi_router::Backend::Warp {
+        slot.cooldown_until = 0;
+        slot.cooldown_reason.clear();
+        return before != 0;
+    }
     match crate::rotation_guard::active(now_ms) {
         Some(cd) => {
             slot.cooldown_until = cd.until;
@@ -256,9 +257,12 @@ pub(crate) fn start(s: &mut App, tx: &mut Tx) {
 fn start_inner(s: &mut App, tx: &mut Tx) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let now = crate::rotation_guard::now_ms();
-        if let Some(cd) = crate::rotation_guard::active(now) {
-            return Err(crate::rotation_guard::wait_message(&cd, now));
+        // Only Cloudflare WARP registrations share the 45-minute rotation cooldown.
+        if crate::wazi_router::load_prefs().backend == crate::wazi_router::Backend::Warp {
+            let now = crate::rotation_guard::now_ms();
+            if let Some(cd) = crate::rotation_guard::active(now) {
+                return Err(crate::rotation_guard::wait_message(&cd, now));
+            }
         }
     }
     let data = crate::dirs::data();
@@ -836,15 +840,20 @@ fn poll_markers(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
 }
 
 /// Whether the configured Egress backend can be rotated automatically from the free-limit panel.
-/// WARP with the in-app auto-rotate enabled is handled inside the Egress router instead; an
-/// organization-managed WARP registration is refused by the worker, so never restart for it.
+/// When the in-app Egress router owns automatic rotation (`enabled && auto` on a rotatable
+/// backend), the worker must not run its own reset loop. An organization-managed WARP
+/// registration is refused by the worker, so never restart for it.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn auto_backend_ok() -> bool {
     let prefs = crate::wazi_router::load_prefs();
+    if prefs.owns_auto_rotation() {
+        return false;
+    }
     match prefs.backend {
-        crate::wazi_router::Backend::Warp => !(prefs.enabled && prefs.auto) && warp_auto_allowed(),
+        crate::wazi_router::Backend::Warp => warp_auto_allowed(),
         crate::wazi_router::Backend::Tor => prefs.enabled,
-        crate::wazi_router::Backend::Proxy | crate::wazi_router::Backend::WireGuard => false,
+        crate::wazi_router::Backend::Proxy => prefs.enabled && prefs.rotatable(),
+        crate::wazi_router::Backend::WireGuard => false,
     }
 }
 
@@ -885,11 +894,14 @@ fn auto_poll(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let now_ms = crate::rotation_guard::now_ms();
-        if let Some(cd) = crate::rotation_guard::active(now_ms) {
-            let wait = (cd.until - now_ms).clamp(250, 30_000) as u64;
-            tx.wake_after(Duration::from_millis(wait));
-            return false;
+        // The registration cooldown only gates Cloudflare WARP rotations.
+        if crate::wazi_router::load_prefs().backend == crate::wazi_router::Backend::Warp {
+            let now_ms = crate::rotation_guard::now_ms();
+            if let Some(cd) = crate::rotation_guard::active(now_ms) {
+                let wait = (cd.until - now_ms).clamp(250, 30_000) as u64;
+                tx.wake_after(Duration::from_millis(wait));
+                return false;
+            }
         }
     }
     let path = data.join(AUTO_FILE);

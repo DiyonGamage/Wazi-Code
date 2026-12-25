@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 /// The Wazi Code version in this source tree.
-pub(crate) const WAZI_VERSION: &str = "0.8.0";
+pub(crate) const WAZI_VERSION: &str = "0.9.0";
 pub(crate) const GITHUB_URL: &str = "https://github.com/DiyonGamage/Wazi-Code";
 pub(crate) const RELEASES_URL: &str = "https://github.com/DiyonGamage/Wazi-Code/releases/latest";
 
@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn version_is_present() {
-        assert_eq!(WAZI_VERSION, "0.8.0");
+        assert_eq!(WAZI_VERSION, "0.9.0");
         let _ = install_mismatch();
     }
 }

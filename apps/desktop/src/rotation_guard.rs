@@ -173,6 +173,7 @@ pub(crate) fn wait_message(cooldown: &Cooldown, now: i64) -> String {
 }
 
 /// Message right after Cloudflare refused a new registration at `now`.
+#[allow(dead_code)] // exercised by tests; kept for callers that report a fresh pause
 pub(crate) fn pause_message(reason: &str, now: i64) -> String {
     let until = now.saturating_add(REGISTRATION_COOLDOWN_MS);
     let reason = if reason.trim().is_empty() { REGISTRATION_REFUSED } else { reason.trim() };

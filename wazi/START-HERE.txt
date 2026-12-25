@@ -1,4 +1,4 @@
-Wazi Code 0.8.0   /   Windows x64 and Linux x64/arm64
+Wazi Code 0.9.0   /   Windows x64 and Linux x64/arm64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
@@ -15,7 +15,7 @@ the new folder. The optimized client uses a separate desktop preferences
 folder from 0.1. OpenCode may still reuse local credentials and sessions.
 
 On Linux: use the .deb, .rpm, AppImage or Arch package from the GitHub
-release, or extract Wazi-Code-0.8.0-linux-x64.tar.zst under ~/.local and
+release, or extract Wazi-Code-0.9.0-linux-x64.tar.zst under ~/.local and
 run ~/.local/bin/wazi-code. The Egress router uses warp-cli / warp-svc,
 tor, wg-quick / wg and pkexec or sudo; on Linux preferences live in
 ~/.local/share/wazi-code/. See README.md for the full Linux build steps.
@@ -112,81 +112,123 @@ Browser and connections
 Reset usage
   When "You've used today's free messages" replaces the message box,
   click Reset usage. Wazi closes and opens a console running its built-in
-  reset worker. The worker stops the bundled engine, checks whether free
-  usage works on the current address with the bundled CLI, and rotates
-  your Cloudflare WARP address only when it does not. It prefers WARP's
-  local proxy route and tries up to three fresh registrations with short
-  pauses. Each address is confirmed with two successful CLI checks before
-  it counts. The saved free sign-in is cleared only after free usage is
-  verified working; other providers stay signed in and a backup is kept
-  under %APPDATA%\wazi-code\backups\. Wazi always reopens afterwards and
-  sends "continue" in the same chat. If the reset fails, WARP is
-  reconnected, the saved sign-in and limit panel stay, and Wazi still
-  reopens. Reset usage needs Cloudflare WARP; the console offers to
-  install it if it is missing. If WARP is in local proxy mode on port
-  40000, Wazi reopens using that local proxy and keeps the engine routed
-  through it. On Ethernet or home Wi-Fi, WARP's Trusted Networks setting
-  can turn WARP off by itself; Wazi switches that off while routing or
-  resetting and restores it when Routing is turned off. Finish sending
-  before resetting: the app closes first.
+  reset worker. The worker stops only Wazi's bundled engine, checks whether
+  free usage works on the current address with the bundled CLI, and when
+  the active backend can rotate it moves to a new exit until one verifies
+  as working. Cloudflare WARP (up to three fresh registrations, confirmed
+  with two successful CLI checks), Tor circuits, and Proxy Pool candidates
+  all follow the same rule: only a verified working exit is kept. A refusal
+  that is not about the exit address stops rotation instead of burning
+  exits. The saved free sign-in is cleared only after free usage is verified
+  working; other providers stay signed in and a backup is kept under
+  %APPDATA%\wazi-code\backups\. Wazi always reopens afterwards and sends
+  "continue" in the same chat. If the reset fails, the saved sign-in and
+  limit panel stay, and Wazi still reopens. After a verified reset through
+  Tor, a Proxy Pool or a static proxy, Wazi turns engine routing on for
+  that verified exit before reopening, so the engine keeps the address
+  that passed the check (WireGuard verify-only leaves routing settings as
+  they were). Reset usage no longer requires Cloudflare WARP: Tor and a
+  rotating Proxy Pool work without it, and the console offers to install
+  WARP only when WARP is the selected backend. Finish sending before
+  resetting: the app closes first.
 
 Egress router (optional)
   The sidebar footer's Egress router button (or the compact Egress button in
   the titlebar when the sidebar is hidden) routes this app's AI requests
   through one verified backend. Pick a backend at the top of the dialog:
 
-  Cloudflare WARP (default) uses WARP's local proxy on 127.0.0.1:40000. The
-  rest of the PC is unaffected. Routing only turns on after Wazi confirms
-  traffic really passes through WARP (warp=on). If WARP says Connected but
-  the route does not answer, Wazi reconnects WARP once and shows the reason
-  it still failed. If WARP is missing, Install Cloudflare WARP downloads the
-  official installer inside Wazi, verifies Cloudflare's signature, and
-  installs it after the Windows admin prompt. Declining changes nothing.
+  Cloudflare WARP (default, optional) uses WARP's local proxy on
+  127.0.0.1:40000. The rest of the PC is unaffected. Routing only turns on
+  after Wazi confirms traffic really passes through WARP (warp=on). If WARP
+  says Connected but the route does not answer, Wazi reconnects WARP once
+  and shows the reason it still failed. If WARP is missing, Install Cloudflare
+  WARP downloads the official installer inside Wazi, verifies Cloudflare's
+  signature, and installs it after the Windows admin prompt. Declining
+  changes nothing.
 
-  Proxy uses your own HTTP(S) or SOCKS5 proxy. Enter a URL such as
-  http://host:8080, http://user:pass@host:8080, socks5://host:1080 or
-  socks5h://user:pass@host:1080. SOCKS5 runs through a local loopback bridge
-  inside Wazi. Credentials stay on this PC in egress.json and are shown
-  redacted. Any complete Cloudflare trace through the proxy counts as working.
+  Proxy Pool uses your own HTTP(S) or SOCKS5 proxies. Enter one URL per
+  line such as http://host:8080, http://user:pass@host:8080,
+  socks5://host:1080 or socks5h://user:pass@host:1080. One URL without
+  {session} is a static proxy. Several lines, or a URL template containing
+  {session} (sticky rotating sessions), make a Proxy Pool that can rotate
+  automatically. The active candidate (or generated session token) is
+  remembered in egress.json as proxyActive. Credentials stay on this PC in
+  egress.json and are always shown redacted.
 
   Tor uses your system Tor's SOCKS port (default 9050, editable). Wazi never
-  bundles Tor. Rotate IP asks Tor's control port (9050 -> 9051, 9150 -> 9151,
-  otherwise SOCKS port + 1) for a new circuit using cookie auth or an optional
-  "torPassword" in egress.json, and confirms the exit address changed.
+  bundles Tor. Rotation asks Tor's control port (9050 -> 9051, 9150 -> 9151,
+  otherwise SOCKS port + 1) for a new circuit using cookie auth or an
+  optional "torPassword" in egress.json, waits for a new exit address and
+  verifies free usage before keeping it.
 
   WireGuard activates a full-tunnel .conf file (AllowedIPs must include
-  0.0.0.0/0) with the system WireGuard for Windows app after the Windows
-  admin prompt. Wazi checks for a recent handshake and a changed egress
-  address before turning routing on. The engine then runs with every proxy
-  variable removed so traffic goes direct through the tunnel. Turning
-  Routing off removes the tunnel only if Wazi started it. Wazi never bundles
-  WireGuard.
+  0.0.0.0/0) with the system WireGuard app after the Windows admin prompt.
+  Wazi checks for a recent handshake and a changed egress address before
+  turning routing on. The engine then runs with every proxy variable removed
+  so traffic goes direct through the tunnel. Turning Routing off removes the
+  tunnel only if Wazi started it. Wazi never bundles WireGuard. WireGuard is
+  not rotated automatically.
 
-  Turning Routing on or off restarts the local engine so new requests use
-  the new route. Rotate IP is available for WARP and Tor; for WARP a fresh
-  registration is requested and Wazi waits until the address changes. With
-  Auto-rotate on (WARP only), Wazi rotates automatically when the free-tier
-  limit is hit. A successful rotation clears the saved free-tier limit and
-  restarts the engine. Only the saved free sign-in is cleared (other
-  providers stay signed in; a backup is kept under
-  %APPDATA%\wazi-code\backups\). Each WARP rotation tries up to three fresh
-  addresses; failed automatic attempts retry with growing backoff (up to
-  10 minutes), and relapses after a rotation slow down the same way.
-  Organization-managed WARP registrations are never rotated.
+  Seamless switching: the engine always talks to one local gateway owned by
+  Wazi on 127.0.0.1. When a rotation promotes a new WARP address, Tor circuit
+  or Proxy Pool candidate, only the gateway's upstream changes. Requests
+  already in flight finish on the old exit, new requests use the new one,
+  and the engine does not need to restart. Turning Routing on or off still
+  restarts the local engine.
+
+  Rotation (Rotate button, Auto-rotate, and Reset usage) is available for
+  WARP, Tor, and a multi-entry or {session} Proxy Pool. Before an exit is
+  kept, Wazi checks that the exit is stable (two trace probes from the same
+  network bucket), skips buckets already tried or resting, then runs the
+  strict free-usage check (two clean CLI successes out of three tries).
+  Only a verified working exit is promoted, and only then is the saved free
+  sign-in cleared and the free-limit hold dropped. A quota-limited bucket
+  is not reused until the next UTC midnight plus 15 minutes; an IP-blocked
+  bucket rests for 24 hours; failing proxy candidates rest 1 to 10 minutes.
+  A refusal that is not tied to the IP address stops rotation right away.
+  WARP registrations still pause for 45 minutes when Cloudflare refuses one;
+  Tor and Proxy Pool are not affected by that pause. Organization-managed
+  WARP registrations are never rotated.
+
+  Auto-rotate: when Routing is on and Auto-rotate is on for a backend that
+  can rotate, Wazi rotates in-app as soon as the free limit appears. When
+  Routing is off (any rotatable backend) or Auto-rotate is off, Reset usage
+  takes over on the next free limit. Automatic attempts back off and stop
+  after repeated failures for the same hold, and relapses after a rotation
+  slow down the same way.
 
   While Routing is on, Wazi checks every 8 seconds that the active backend
-  is still reachable (WARP port, proxy, Tor SOCKS + bridge, WireGuard
-  handshake) and again after every router job. If it stops, the sidebar and
-  titlebar show "Check" (with a warning dot) and the dialog says the route is
-  not reachable. Refresh or turn Routing off and on again after the backend
+  is still reachable (WARP port, proxy, Tor SOCKS, WireGuard handshake) and
+  again after every router job. If it stops, the sidebar and titlebar show
+  "Check" (with a warning dot) and the dialog says the route is not
+  reachable. Refresh or turn Routing off and on again after the backend
   reconnects; the indicator returns to "On" by itself once it answers.
   If WARP is set to turn off on Ethernet or Wi-Fi networks (Trusted
   Networks), Wazi switches those settings off while WARP routing is on and
   restores them when you turn Routing off. Inherited ALL_PROXY values are
   ignored and "*" is removed from NO_PROXY while routing so engine traffic
-  cannot bypass the chosen route. Reset usage follows the selected backend:
-  WARP rotates as before, Tor rotates circuits, and Proxy/WireGuard only
-  verify free usage and clear the saved sign-in when it works.
+  cannot bypass the chosen route.
+
+New in 0.9.0
+  Rotation no longer requires Cloudflare WARP. Auto-rotate and Reset usage
+  work with a rotating Proxy Pool (several proxy URLs or a {session}
+  template) and with Tor, and still work with WARP when you choose it.
+
+  The engine now sends all AI traffic through one local gateway owned by
+  Wazi. A rotation swaps the gateway's upstream without changing the
+  engine's settings or restarting it: requests in flight finish on the old
+  exit and new requests leave from the new exit.
+
+  Every rotation is verified before it is used: two trace probes must land
+  in the same network bucket, the bucket must not be cooling down, and the
+  bundled CLI must confirm free usage with two clean successes out of three
+  tries. Wazi remembers quota-limited buckets until the next UTC midnight
+  plus 15 minutes, rests IP-blocked buckets for 24 hours, and backs off
+  failing proxy candidates for 1 to 10 minutes in egress-ledger.json. A
+  refusal that is not about the IP address stops rotation instead of trying
+  more exits. The 45-minute Cloudflare registration pause now applies only
+  to WARP. A verified Reset usage turns routing on for the verified Tor,
+  Proxy Pool or static-proxy exit. /jailbreak is unchanged.
 
 New in 0.8.0
   /jailbreak: open the panel from the composer or the starter shelf. It
