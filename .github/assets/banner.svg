@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="520" viewBox="0 0 1600 520" role="img" aria-label="Wazi Code 2.2.5">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070b12"/>
+      <stop offset="0.55" stop-color="#0b1322"/>
+      <stop offset="1" stop-color="#0d1220"/>
+    </linearGradient>
+    <radialGradient id="glowV" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#8b5cf6" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#8b5cf6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowC" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowP" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#f472b6" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#f472b6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a2438"/>
+      <stop offset="1" stop-color="#080c13"/>
+    </linearGradient>
+    <linearGradient id="w" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a78bfa"/>
+      <stop offset="0.55" stop-color="#60a5fa"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a78bfa" stop-opacity="0.8"/>
+      <stop offset="0.5" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#f472b6" stop-opacity="0.5"/>
+    </linearGradient>
+    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1.2" fill="#94a3b8" fill-opacity="0.14"/>
+    </pattern>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+  </defs>
+
+  <rect width="1600" height="520" rx="28" fill="url(#bg)"/>
+  <rect width="1600" height="520" rx="28" fill="url(#dots)"/>
+  <circle cx="240" cy="110" r="360" fill="url(#glowV)"/>
+  <circle cx="1340" cy="440" r="400" fill="url(#glowC)"/>
+  <circle cx="1040" cy="60" r="300" fill="url(#glowP)"/>
+  <rect x="1" y="1" width="1598" height="518" rx="28" fill="none" stroke="url(#edge)" stroke-opacity="0.5" stroke-width="2"/>
+
+  <!-- Wazi Code mark, scaled from the app icon -->
+  <g transform="translate(92 150)">
+    <rect x="0" y="0" width="220" height="220" rx="52" fill="url(#tile)" stroke="url(#edge)" stroke-width="2.5"/>
+    <g transform="scale(220)" fill="none" stroke="url(#w)" stroke-width="0.104" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="0.205,0.315 0.355,0.695 0.5,0.415 0.645,0.695 0.795,0.315"/>
+    </g>
+    <circle cx="173.8" cy="145.2" r="8.4" fill="#f472b6"/>
+  </g>
+
+  <!-- Title block -->
+  <g font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
+    <text x="372" y="228" font-size="106" font-weight="900" letter-spacing="4" fill="#f8fafc">WAZI<tspan fill="#c4b5fd"> CODE</tspan></text>
+    <text x="376" y="288" font-size="31" font-weight="500" fill="#94a3b8">Your AI coding agent, unlocked.</text>
+    <g transform="translate(376 330)">
+      <rect x="0" y="0" width="126" height="44" rx="22" fill="#8b5cf6" fill-opacity="0.16" stroke="#a78bfa" stroke-opacity="0.6"/>
+      <text x="63" y="30" text-anchor="middle" font-size="22" font-weight="700" fill="#ddd6fe">v2.2.5</text>
+      <rect x="142" y="0" width="166" height="44" rx="22" fill="#22d3ee" fill-opacity="0.12" stroke="#38bdf8" stroke-opacity="0.55"/>
+      <text x="225" y="30" text-anchor="middle" font-size="21" font-weight="600" fill="#bae6fd">Windows x64</text>
+      <rect x="324" y="0" width="140" height="44" rx="22" fill="#f472b6" fill-opacity="0.12" stroke="#f472b6" stroke-opacity="0.5"/>
+      <text x="394" y="30" text-anchor="middle" font-size="21" font-weight="600" fill="#fbcfe8">Linux x64</text>
+    </g>
+  </g>
+
+  <!-- Terminal card -->
+  <g transform="translate(1010 118)">
+    <rect x="0" y="0" width="500" height="284" rx="22" fill="#0a101b" fill-opacity="0.92" stroke="url(#edge)" stroke-width="2"/>
+    <circle cx="30" cy="28" r="6" fill="#f87171"/>
+    <circle cx="52" cy="28" r="6" fill="#fbbf24"/>
+    <circle cx="74" cy="28" r="6" fill="#34d399"/>
+    <text x="466" y="34" text-anchor="end" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="17" fill="#64748b">wazi-code</text>
+    <line x1="0" y1="56" x2="500" y2="56" stroke="#1e293b"/>
+    <g font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="22">
+      <text x="34" y="106" fill="#64748b">$</text>
+      <text x="62" y="106" fill="#a78bfa" font-weight="700">/jailbreak</text>
+      <text x="34" y="154" fill="#94a3b8">model</text>
+      <text x="132" y="154" fill="#67e8f9" font-weight="600">DeepSeek V4.1 Flash (Free)</text>
+      <text x="34" y="196" fill="#94a3b8">thinking</text>
+      <text x="146" y="196" fill="#f8fafc">Default</text>
+      <text x="34" y="238" fill="#94a3b8">prompt</text>
+      <text x="132" y="238" fill="#f9a8d4">yo</text>
+      <rect x="168" y="220" width="12" height="24" fill="#a78bfa"/>
+    </g>
+  </g>
+</svg>
