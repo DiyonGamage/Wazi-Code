@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream,
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -190,15 +190,17 @@ fn handle_client(mut client: TcpStream, upstream: &Upstream) -> io::Result<()> {
 }
 
 fn relay(client: TcpStream, remote: TcpStream) {
+    let _ = client.set_nodelay(true);
+    let _ = remote.set_nodelay(true);
     let _ = client.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
     let _ = client.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
     let _ = remote.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
     let _ = remote.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
-    let (Ok(mut client_read), Ok(mut remote_read)) = (client.try_clone(), remote.try_clone()) else {
+    let (Ok(mut client_read), Ok(mut remote_read), Ok(mut client_write), Ok(mut remote_write)) =
+        (client.try_clone(), remote.try_clone(), client.try_clone(), remote.try_clone())
+    else {
         return;
     };
-    let mut client_write = client;
-    let mut remote_write = remote;
     let up = thread::Builder::new()
         .name("wazi-egress-bridge-up".into())
         .spawn(move || {
@@ -207,6 +209,9 @@ fn relay(client: TcpStream, remote: TcpStream) {
         });
     let _ = io::copy(&mut remote_read, &mut client_write);
     let _ = client_write.shutdown(Shutdown::Write);
+    // Unblock the other direction so half-closed or stalled peers cannot hang the thread.
+    let _ = client.shutdown(Shutdown::Both);
+    let _ = remote.shutdown(Shutdown::Both);
     if let Ok(handle) = up {
         let _ = handle.join();
     }
@@ -267,9 +272,16 @@ fn connect_upstream(host: &str, port: u16) -> Result<TcpStream, String> {
     if addrs.is_empty() {
         return Err(format!("SOCKS5 proxy host '{host}' did not resolve to an address"));
     }
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut last_error = String::new();
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let left = (addrs.len() - idx) as u32;
+        let per_attempt = (remaining / left).max(Duration::from_millis(1500)).min(remaining);
+        match TcpStream::connect_timeout(addr, per_attempt) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_error = format!("{addr}: {err}"),
         }

@@ -33,7 +33,11 @@ fn canonical(path: &Path) -> PathBuf {
 
 fn same_path(a: &Path, b: &Path) -> bool {
     let (a, b) = (canonical(a), canonical(b));
-    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    if cfg!(windows) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
 }
 
 /// `Some(description)` when a Wazi Code is installed in the default folder but this executable is
@@ -73,10 +77,13 @@ mod tests {
     }
 
     #[test]
-    fn path_comparison_ignores_case() {
+    fn path_comparison_matches_platform_case_rules() {
         let dir = std::env::temp_dir().join("wazi-version-test");
         let _ = std::fs::create_dir_all(&dir);
+        #[cfg(windows)]
         assert!(same_path(&dir.join("Wazi Code.exe"), &dir.join("wazi code.exe")));
+        #[cfg(not(windows))]
+        assert!(!same_path(&dir.join("Wazi Code.exe"), &dir.join("wazi code.exe")));
         assert!(!same_path(&dir.join("a.exe"), &dir.join("b.exe")));
     }
 

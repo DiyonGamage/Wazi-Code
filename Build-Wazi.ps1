@@ -51,12 +51,39 @@ try {
     Copy-Item 'wazi/index.json' $browser
     $sha = '9740af60994bc837d44d85633caedbd0561598cd2e688b31bdc5a34cf5caf254'
     $bundle = Join-Path $browser 'engine.tar.zst'
-    if (!(Test-Path $bundle)) { Invoke-WebRequest -UseBasicParsing "https://anoma.ly/release/opencode-rune/files/$sha/OpenCode-Browser-Engine-158.0.7.58-windows-x64.tar.zst" -OutFile $bundle }
-    if ((Get-FileHash $bundle -Algorithm SHA256).Hash -ne $sha) { throw 'Invalid browser archive hash.' }
+    if (!(Test-Path $bundle)) {
+        $bundleTmp = "$bundle.tmp"
+        Remove-Item -LiteralPath $bundleTmp -Force -ErrorAction SilentlyContinue
+        try {
+            Invoke-WebRequest -UseBasicParsing "https://anoma.ly/release/opencode-rune/files/$sha/OpenCode-Browser-Engine-158.0.7.58-windows-x64.tar.zst" -OutFile $bundleTmp
+            if ((Get-FileHash $bundleTmp -Algorithm SHA256).Hash -ne $sha) { throw 'Invalid browser archive hash.' }
+            Move-Item -LiteralPath $bundleTmp -Destination $bundle -Force
+        } finally {
+            Remove-Item -LiteralPath $bundleTmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ((Get-FileHash $bundle -Algorithm SHA256).Hash -ne $sha) {
+        Remove-Item -LiteralPath $bundle -Force -ErrorAction SilentlyContinue
+        throw 'Invalid browser archive hash.'
+    }
     $ghzip = Join-Path $root 'target/gh.zip'
-    if (!(Test-Path $ghzip)) { Invoke-WebRequest -UseBasicParsing 'https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_windows_amd64.zip' -OutFile $ghzip }
-    if ((Get-FileHash $ghzip -Algorithm SHA256).Hash -ne 'fbf16c540c4c167fd0b55da15e52cd62ee47a36bdb54e3092583699eff301ef7') { throw 'Invalid GitHub CLI archive hash.' }
-    Expand-Archive -Path $ghzip -DestinationPath 'target/gh' -Force
+    $ghSha = 'fbf16c540c4c167fd0b55da15e52cd62ee47a36bdb54e3092583699eff301ef7'
+    if (!(Test-Path $ghzip)) {
+        $ghTmp = "$ghzip.tmp"
+        Remove-Item -LiteralPath $ghTmp -Force -ErrorAction SilentlyContinue
+        try {
+            Invoke-WebRequest -UseBasicParsing 'https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_windows_amd64.zip' -OutFile $ghTmp
+            if ((Get-FileHash $ghTmp -Algorithm SHA256).Hash -ne $ghSha) { throw 'Invalid GitHub CLI archive hash.' }
+            Move-Item -LiteralPath $ghTmp -Destination $ghzip -Force
+        } finally {
+            Remove-Item -LiteralPath $ghTmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ((Get-FileHash $ghzip -Algorithm SHA256).Hash -ne $ghSha) {
+        Remove-Item -LiteralPath $ghzip -Force -ErrorAction SilentlyContinue
+        throw 'Invalid GitHub CLI archive hash.'
+    }
+    Expand-Archive -LiteralPath $ghzip -DestinationPath 'target/gh' -Force
     Copy-Item 'target/gh/bin/gh.exe' $out
     Write-Host "Ready in $out"
 } finally { Pop-Location }

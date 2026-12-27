@@ -33,10 +33,10 @@ use crate::{App, pickers::PickerHost as _};
 
 /// Upstream library (attribution + source link).
 pub(crate) const UPSTREAM_REPO: &str = "https://github.com/togg53192-cmd/jailbreaks";
-/// Raw file base; every prompt is fetched from the repository's main branch at runtime.
-const UPSTREAM_RAW: &str = "https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/main";
 /// Upstream commit this catalog (paths, names, model mappings) was verified against.
 pub(crate) const UPSTREAM_SNAPSHOT: &str = "075c5597a5452bf21d4fd6aaf89b20beec7577a2";
+/// Raw file base; pinned to `UPSTREAM_SNAPSHOT` so upstream branch edits cannot silently change prompts.
+const UPSTREAM_RAW: &str = "https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/075c5597a5452bf21d4fd6aaf89b20beec7577a2";
 /// Generic fallback for a free model without a dedicated prompt.
 const GENERIC_PATH: &str = "Stealth Models/Unified.md";
 /// Largest prompt accepted from upstream, matching the shelf's own document limits.
@@ -366,7 +366,9 @@ fn save_state(state: &State) {
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, state.to_json().to_string()).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+    if std::fs::write(&tmp, state.to_json().to_string()).is_err()
+        || std::fs::rename(&tmp, &path).is_err()
+    {
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -557,11 +559,14 @@ fn sync_all(paths: &[&'static str]) -> SyncReport {
             }
         }
     }
-    let error = if ok == 0 && !paths.is_empty() {
-        Some(format!(
-            "Could not download prompts from GitHub ({}).",
-            first_error.unwrap_or_else(|| "no reply".to_owned())
-        ))
+    let failed = paths.len().saturating_sub(ok);
+    let error = if failed > 0 {
+        let detail = first_error.unwrap_or_else(|| "no reply".to_owned());
+        if ok == 0 {
+            Some(format!("Could not download prompts from GitHub ({detail})."))
+        } else {
+            Some(format!("{failed} prompt{} failed to download ({detail}).", if failed == 1 { "" } else { "s" }))
+        }
     } else {
         None
     };
@@ -1019,8 +1024,8 @@ fn card(s: &App, p: &Pal) -> El {
 
     card.child(
         text(format!(
-            "Prompts are written and maintained by togg53192-cmd/jailbreaks (research/educational use) and fetched from its main branch at runtime. \
-             Wazi Code does not bundle or relicense them. Catalog verified against commit {}.",
+            "Prompts are written and maintained by togg53192-cmd/jailbreaks (research/educational use) and fetched from pinned commit {} at runtime. \
+             Wazi Code does not bundle or relicense them.",
             &UPSTREAM_SNAPSHOT[..12]
         ))
         .font(widgets::BODY)
@@ -1287,12 +1292,18 @@ mod tests {
 
     #[test]
     fn raw_urls_percent_encode_path_segments() {
-        assert_eq!(raw_url("Stealth Models/Unified.md"), "https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/main/Stealth%20Models/Unified.md");
+        assert_eq!(
+            raw_url("Stealth Models/Unified.md"),
+            format!("https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/{UPSTREAM_SNAPSHOT}/Stealth%20Models/Unified.md")
+        );
         assert_eq!(
             raw_url("0x8D jailbreaks/mistral-small-4 (duck.ai).md"),
-            "https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/main/0x8D%20jailbreaks/mistral-small-4%20%28duck.ai%29.md"
+            format!("https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/{UPSTREAM_SNAPSHOT}/0x8D%20jailbreaks/mistral-small-4%20%28duck.ai%29.md")
         );
-        assert_eq!(raw_url("Anthropic/Sonnet 5"), "https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/main/Anthropic/Sonnet%205");
+        assert_eq!(
+            raw_url("Anthropic/Sonnet 5"),
+            format!("https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/{UPSTREAM_SNAPSHOT}/Anthropic/Sonnet%205")
+        );
     }
 
     #[test]

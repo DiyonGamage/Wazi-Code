@@ -34,6 +34,9 @@ pub fn validate_tunnel_name(name: &str) -> Result<(), String> {
     if name.starts_with('.') || name.ends_with('.') {
         return Err("The WireGuard config file name cannot start or end with a dot.".into());
     }
+    if name.trim() != name {
+        return Err("The WireGuard config file name cannot start or end with spaces.".into());
+    }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
@@ -48,18 +51,14 @@ pub fn validate_tunnel_name(name: &str) -> Result<(), String> {
 
 /// Derives the WireGuard tunnel name from a config path and validates it.
 pub fn tunnel_name(config: &Path) -> Result<String, String> {
-    if config
+    if !config
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| !ext.eq_ignore_ascii_case("conf"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("conf"))
     {
         return Err("The WireGuard config must be a .conf file.".into());
     }
-    let stem = config
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .unwrap_or("");
+    let stem = config.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     validate_tunnel_name(stem)?;
     Ok(stem.to_owned())
 }
@@ -262,6 +261,8 @@ PersistentKeepalive = 25
         assert!(tunnel_name(&path("bad;name.conf")).is_err());
         assert!(tunnel_name(&path(".hidden.conf")).is_err());
         assert!(tunnel_name(&path("name.txt")).is_err());
+        assert!(tunnel_name(&path("wg0")).is_err());
+        assert!(tunnel_name(&path("wg .conf")).is_err());
         assert!(validate_tunnel_name(&"a".repeat(49)).is_err());
     }
 

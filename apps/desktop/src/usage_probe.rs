@@ -140,13 +140,15 @@ pub(crate) fn confirm_usage(probe: &Path, route: Route, on_step: &mut dyn FnMut(
     verdict(works, quota, ip, non_ip)
 }
 
-fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
     pipe.map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     })
 }
 
@@ -199,6 +201,30 @@ fn set_cli_proxy(cmd: &mut Command, proxy: String) {
     cmd.env("NO_PROXY", &joined).env("no_proxy", &joined);
 }
 
+/// Checks whether `word` appears in lowercase `haystack` bounded by non-alphanumeric characters
+/// (so `"ip"` does not match `"script"`, `"zip"`, or `"pipeline"`, and `"429"` does not match `"4290"`).
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(word) {
+        let start = from + rel;
+        let end = start + word.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map(char::len_utf8).unwrap_or(1);
+        from = start + step;
+    }
+    false
+}
+
 /// The exit bucket's daily free allowance is spent (or the provider is rate-limiting free
 /// requests). `429` alone is deliberately not enough: OpenCode also returns plain rate limits.
 fn is_quota_limited(lower: &str) -> bool {
@@ -215,8 +241,10 @@ fn is_quota_limited(lower: &str) -> bool {
         "quota exhausted",
     ];
     MARKERS.iter().any(|marker| lower.contains(marker))
-        || (lower.contains("429")
-            && (lower.contains("free") || lower.contains("quota") || lower.contains("usage limit")))
+        || (contains_word(lower, "429")
+            && (contains_word(lower, "free")
+                || contains_word(lower, "quota")
+                || lower.contains("usage limit")))
 }
 
 /// A refusal that a new exit IP cannot fix: free-tier eligibility (client shape/fingerprint,
@@ -268,7 +296,10 @@ fn is_ip_blocked(lower: &str) -> bool {
         "banned ip",
     ];
     MARKERS.iter().any(|marker| lower.contains(marker))
-        || (lower.contains("ip") && (lower.contains("blocked") || lower.contains("banned") || lower.contains("abuse")))
+        || (contains_word(lower, "ip")
+            && (contains_word(lower, "blocked")
+                || contains_word(lower, "banned")
+                || contains_word(lower, "abuse")))
 }
 
 fn classify(status_ok: bool, text: &str) -> Usage {
@@ -359,14 +390,15 @@ fn test_usage(probe: &Path, route: Route) -> Usage {
         std::thread::sleep(Duration::from_millis(100));
     }
     let mut text = String::new();
+    let pipe_wait = Duration::from_millis(500);
     if let Some(reader) = out_reader
-        && let Ok(bytes) = reader.join()
+        && let Ok(bytes) = reader.recv_timeout(pipe_wait)
     {
         text.push_str(&String::from_utf8_lossy(&bytes));
     }
     text.push('\n');
     if let Some(reader) = err_reader
-        && let Ok(bytes) = reader.join()
+        && let Ok(bytes) = reader.recv_timeout(pipe_wait)
     {
         text.push_str(&String::from_utf8_lossy(&bytes));
     }
@@ -426,6 +458,10 @@ mod tests {
         // A plain 403 without an address-specific marker must not burn exits.
         assert_eq!(classify(false, "403 Forbidden"), Usage::Unverified);
         assert_eq!(classify(false, "403: invalid api key"), Usage::Unverified);
+        // Substrings containing "ip" or "429" inside unrelated words/numbers must not misclassify.
+        assert_eq!(classify(false, "the script is blocked by local policy"), Usage::Unverified);
+        assert_eq!(classify(false, "pipeline description: abuse check"), Usage::Unverified);
+        assert_eq!(classify(false, "free memory: 4290 MB"), Usage::Unverified);
     }
 
     #[test]

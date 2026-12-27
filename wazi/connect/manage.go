@@ -1,12 +1,12 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -17,6 +17,7 @@ var page []byte
 var origin string
 var secret = nonce()
 var last atomic.Int64
+var activeSrv atomic.Pointer[http.Server]
 
 func manage() error {
 	ln, e := net.Listen("tcp4", "127.0.0.1:0")
@@ -25,6 +26,7 @@ func manage() error {
 	}
 	origin = "http://" + ln.Addr().String()
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 12 * time.Second, WriteTimeout: 90 * time.Second, IdleTimeout: 25 * time.Second}
+	activeSrv.Store(srv)
 	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -143,6 +145,13 @@ func action(which, app, data, tool string) (any, error) {
 				}
 			})
 		}
+	case "remove_remote":
+		if _, ok := s.Remote[app]; ok {
+			note(app, "Removed from Wazi · Remove in /mcp if still listed")
+			return M{}, update(func(v *State) {
+				delete(v.Remote, app)
+			})
+		}
 	case "grant":
 		if data != "ask" && data != "allow" && data != "off" {
 			break
@@ -162,7 +171,14 @@ func action(which, app, data, tool string) (any, error) {
 			}
 		}
 	case "quit":
-		go func() { time.Sleep(400 * time.Millisecond); os.Exit(0) }()
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			if srv := activeSrv.Load(); srv != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(ctx)
+			}
+		}()
 		return M{}, nil
 	}
 	return nil, errors.New("Unavailable action.")

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +40,7 @@ const events = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 var scopes = map[string]string{"gmail": "gmail.readonly", "drive": "drive.readonly", "calendar": "calendar.readonly"}
 var repo = regexp.MustCompile("^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$")
 var ident = regexp.MustCompile("^[A-Za-z0-9_-]+$")
-var number = regexp.MustCompile("^[0-9]{1,10}$")
+var number = regexp.MustCompile("^[1-9][0-9]{0,9}$")
 
 func github() (string, string, error) {
 	tok, e := run("gh.exe", "auth", "token", "--hostname", "github.com")
@@ -182,10 +183,16 @@ func call(name string, args map[string]string) (string, error) {
 		if name == "gmail_search" {
 			var result struct{ Messages []struct{ Id string } }
 			if json.Unmarshal(b, &result) == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				defer cancel()
 				out := []string{}
 				for _, m := range result.Messages {
 					if ident.MatchString(m.Id) {
-						h, e := get(mail+"/"+m.Id+"?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&fields=id,snippet,payload(headers)", token)
+						if ctx.Err() != nil {
+							out = append(out, m.Id)
+							continue
+						}
+						h, e := getContext(ctx, mail+"/"+m.Id+"?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&fields=id,snippet,payload(headers)", token)
 						if e == nil {
 							out = append(out, mailText(h))
 						} else {

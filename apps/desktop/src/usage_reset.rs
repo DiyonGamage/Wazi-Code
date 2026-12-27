@@ -382,12 +382,8 @@ fn spawn_windows(s: &App) -> Result<(), String> {
         return Err(format!("Could not write the reset supervisor: {e}"));
     }
 
-    let mut cmd = Command::new("cmd.exe");
-    cmd.arg("/c")
-        .arg("start")
-        .arg("")
-        .arg("powershell.exe")
-        .arg("-NoLogo")
+    let mut cmd = Command::new("powershell.exe");
+    cmd.arg("-NoLogo")
         .arg("-NoProfile")
         .arg("-ExecutionPolicy")
         .arg("Bypass")
@@ -399,9 +395,9 @@ fn spawn_windows(s: &App) -> Result<(), String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        cmd.creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
     }
     match cmd.spawn() {
         Ok(_) => Ok(()),
@@ -725,6 +721,12 @@ fn poll_markers(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let relaunch_error = result
+            .as_ref()
+            .and_then(|v| v["relaunchError"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         if ok {
             record_success(&data, *s.now_ms);
             crate::free_limit::clear(s);
@@ -749,6 +751,9 @@ fn poll_markers(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
                 crate::status_toast::succeed(s, "Usage reset", "Free usage is ready. Continuing in this chat...");
             } else {
                 crate::status_toast::succeed(s, "Usage reset", "Free usage is ready on the new connection.");
+            }
+            if !relaunch_error.is_empty() {
+                crate::status_toast::fail(s, "Usage reset", relaunch_error);
             }
         } else {
             let detail = if message.is_empty() {

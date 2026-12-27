@@ -82,6 +82,11 @@ func connectGoogle(app, raw string) (string, error) {
 	v := nonce()
 	hash := sha256.Sum256([]byte(v))
 	mu.Lock()
+	for k, flow := range login {
+		if time.Since(flow.Started) > 10*time.Minute {
+			delete(login, k)
+		}
+	}
 	login[state] = Flow{app, v, s.ID, time.Now()}
 	notes[app] = "Waiting for Google…"
 	mu.Unlock()
@@ -196,18 +201,24 @@ func loginGithub() error {
 
 var curated = map[string]string{"notion": "https://mcp.notion.com/mcp", "linear": "https://mcp.linear.app/mcp", "sentry": "https://mcp.sentry.dev/mcp", "slack": "https://mcp.slack.com/mcp", "figma": "https://mcp.figma.com/mcp"}
 
+var remoteHostRe = regexp.MustCompile(`^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$`)
+
+func validRemoteURL(addr string) bool {
+	u, e := url.Parse(addr)
+	return e == nil && u.Scheme == "https" && strings.Contains(u.Hostname(), ".") && u.User == nil && u.RawQuery == "" && u.Fragment == "" && !strings.ContainsAny(u.Host, "[]:") && remoteHostRe.MatchString(u.Hostname())
+}
+
 func addRemote(app, addr string) error {
 	if curated[app] != "" {
 		addr = curated[app]
 	} else if !strings.HasPrefix(app, "custom_") || !ident.MatchString(app) || len(app) > 50 {
 		return errors.New("Invalid server name.")
 	}
-	u, e := url.Parse(addr)
-	if e != nil || u.Scheme != "https" || !strings.Contains(u.Hostname(), ".") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(u.Host, "[]:") || !regexp.MustCompile(`^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$`).MatchString(u.Hostname()) {
+	if !validRemoteURL(addr) {
 		return errors.New("Use a public HTTPS MCP endpoint without credentials or query strings.")
 	}
 	name := "wazi_" + app
-	_, e = run("opencode-cli.exe", "mcp", "add", "--global", "--url", addr, name)
+	_, e := run(cliExeName(), "mcp", "add", "--global", "--url", addr, name)
 	if e != nil {
 		return errors.New("OpenCode could not add this server.")
 	}
@@ -222,9 +233,9 @@ func remoteAuth(app string) error {
 	if e != nil || s.Remote[app] == "" {
 		return errors.New("Add this server first.")
 	}
-	_, e = run("opencode-cli.exe", "mcp", "auth", "wazi_"+app)
+	_, e = run(cliExeName(), "mcp", "auth", "wazi_"+app)
 	if e != nil {
-		return errors.New("Use /mcp to finish setup. The provider may require admin approval or its own OAuth app.")
+		return errors.New("Interactive sign-in is not available in the background. Open /mcp in Wazi to finish setup.")
 	}
 	note(app, "Sign-in finished · Check /mcp")
 	return nil
@@ -252,7 +263,7 @@ func registry(q string) ([]M, error) {
 	seen := map[string]bool{}
 	for _, w := range list.Servers {
 		for _, remote := range w.Server.Remotes {
-			if remote.Type != "streamable-http" || !strings.HasPrefix(remote.URL, "https://") || strings.ContainsAny(remote.URL, "{}?#") || seen[remote.URL] {
+			if remote.Type != "streamable-http" || !validRemoteURL(remote.URL) || strings.ContainsAny(remote.URL, "{}?#") || seen[remote.URL] {
 				continue
 			}
 			seen[remote.URL] = true

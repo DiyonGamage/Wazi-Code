@@ -183,7 +183,19 @@ fn auth_with_cookie(port: u16) -> Result<Session, String> {
                 continue;
             }
         };
-        let lines = session.command(&format!("AUTHENTICATE {}", hex_encode(&bytes)))?;
+        let lines = match session.command(&format!("AUTHENTICATE {}", hex_encode(&bytes))) {
+            Ok(lines) => lines,
+            Err(err) => {
+                problems.push(format!("{}: {err}", path.display()));
+                // Tor may close the control connection after a failed auth attempt; reconnect for
+                // the next candidate cookie path.
+                if let Ok(reconnected) = Session::connect(port) {
+                    session = reconnected;
+                    continue;
+                }
+                break;
+            }
+        };
         if reply_ok(&lines) {
             return Ok(session);
         }

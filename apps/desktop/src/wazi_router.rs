@@ -133,10 +133,6 @@ impl Default for Prefs {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prefs_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata).join("wazi-code").join("egress.json"));
-    }
     crate::dirs::data().map(|d| d.join("egress.json"))
 }
 

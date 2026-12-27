@@ -19,9 +19,9 @@ for %%F in ("Wazi Code.exe" "opencode-cli.exe" "Wazi Connect.exe" "Install-Wazi.
   )
 )
 
-rem Clear Windows "downloaded from the internet" marks so the unsigned
-rem app does not trigger SmartScreen when it is launched after install.
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" >nul 2>&1
+rem Clear Mark-of-the-Web only on the installer script itself; Install-Wazi.ps1
+rem unblocks only the explicit Wazi Code files it copies into the install folder.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Unblock-File -LiteralPath '%~dp0Install-Wazi.ps1' -ErrorAction SilentlyContinue" >nul 2>&1
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install-Wazi.ps1" -Launch
 if errorlevel 1 (

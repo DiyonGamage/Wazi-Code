@@ -587,10 +587,18 @@ fn is_warp_owner(name: &str) -> bool {
     lower.contains("warp")
 }
 
+fn is_loopback_or_wildcard_local(local: &str, port: u16) -> bool {
+    let suffix = format!(":{port}");
+    let Some(host) = local.strip_suffix(&suffix) else { return false };
+    matches!(
+        host,
+        "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]" | "::" | "[::]" | "::ffff:127.0.0.1" | "[::ffff:127.0.0.1]" | "*"
+    )
+}
+
 /// Parses `netstat -ano` output and returns the PID of the process listening on TCP `port`.
 #[cfg(any(windows, test))]
 fn listening_pid(netstat: &str, port: u16) -> Option<u32> {
-    let suffix = format!(":{port}");
     for line in netstat.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 5 || !cols[0].eq_ignore_ascii_case("TCP") {
@@ -598,7 +606,11 @@ fn listening_pid(netstat: &str, port: u16) -> Option<u32> {
         }
         let local = cols[1];
         let foreign = cols[2];
-        if !foreign.ends_with(":0") || !local.ends_with(&suffix) {
+        let state = cols[3];
+        if !state.eq_ignore_ascii_case("LISTENING")
+            || !foreign.ends_with(":0")
+            || !is_loopback_or_wildcard_local(local, port)
+        {
             continue;
         }
         if let Ok(pid) = cols[cols.len() - 1].parse::<u32>() {
@@ -653,7 +665,6 @@ fn pid_from_ss_users(users: &str) -> Option<u32> {
 /// Parses `ss -ltnp` output and returns the PID of the process listening on TCP `port`.
 #[cfg(any(test, target_os = "linux"))]
 fn listening_pid_ss(ss: &str, port: u16) -> Option<u32> {
-    let suffix = format!(":{port}");
     for line in ss.lines() {
         let mut cols = line.split_whitespace();
         let Some(state) = cols.next() else { continue };
@@ -664,7 +675,7 @@ fn listening_pid_ss(ss: &str, port: u16) -> Option<u32> {
         let Some(_recv) = cols.next() else { continue };
         let Some(_send) = cols.next() else { continue };
         let Some(local) = cols.next() else { continue };
-        if !local.ends_with(&suffix) {
+        if !is_loopback_or_wildcard_local(local, port) {
             continue;
         }
         if let Some(users) = cols.find(|col| col.starts_with("users:"))
@@ -1170,8 +1181,19 @@ fn purge_auth_file(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn is_opencode_host(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
+}
+
 /// Clears the saved free-tier credential/account rows from one engine database, backing up the
-/// affected rows under `%APPDATA%\wazi-code\backups\` first. Other providers' rows are kept.
+/// affected rows under the app's data folder (`backups/`) first. Other providers' rows are kept.
 fn purge_identity_db(db_path: &Path, index: usize) -> Result<bool, String> {
     if !db_path.is_file() {
         return Ok(false);
@@ -1190,18 +1212,24 @@ fn purge_identity_db(db_path: &Path, index: usize) -> Result<bool, String> {
          FROM credential WHERE integration_id = 'opencode'",
         &["id", "integration_id", "label", "value", "connector_id", "method_id", "active", "time_created", "time_updated"],
     )?;
-    let account = dump_or_empty(
+    let account: Vec<serde_json::Value> = dump_or_empty(
         &conn,
         "SELECT id, email, url, access_token, refresh_token, token_expiry, time_created, time_updated \
-         FROM account WHERE url LIKE '%opencode.ai%'",
+         FROM account",
         &["id", "email", "url", "access_token", "refresh_token", "token_expiry", "time_created", "time_updated"],
-    )?;
-    let control_account = dump_or_empty(
+    )?
+    .into_iter()
+    .filter(|row| row["url"].as_str().is_some_and(is_opencode_host))
+    .collect();
+    let control_account: Vec<serde_json::Value> = dump_or_empty(
         &conn,
         "SELECT email, url, access_token, refresh_token, token_expiry, active, time_created, time_updated \
-         FROM control_account WHERE url LIKE '%opencode.ai%'",
+         FROM control_account",
         &["email", "url", "access_token", "refresh_token", "token_expiry", "active", "time_created", "time_updated"],
-    )?;
+    )?
+    .into_iter()
+    .filter(|row| row["url"].as_str().is_some_and(is_opencode_host))
+    .collect();
 
     if credential.is_empty() && account.is_empty() && control_account.is_empty() {
         return Ok(false);
@@ -1213,9 +1241,9 @@ fn purge_identity_db(db_path: &Path, index: usize) -> Result<bool, String> {
         let backups = dir.join("backups");
         std::fs::create_dir_all(&backups)
             .map_err(|e| format!("could not create the backup folder: {e}"))?;
-        let secs = SystemTime::now()
+        let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_millis())
             .unwrap_or(0);
         let backup = serde_json::json!({
             "credential": credential,
@@ -1223,9 +1251,9 @@ fn purge_identity_db(db_path: &Path, index: usize) -> Result<bool, String> {
             "control_account": control_account,
         });
         let name = if index == 0 {
-            format!("free-identity-{secs}.json")
+            format!("free-identity-{millis}.json")
         } else {
-            format!("free-identity-{secs}-{index}.json")
+            format!("free-identity-{millis}-{index}.json")
         };
         std::fs::write(
             backups.join(name),
@@ -1238,16 +1266,37 @@ fn purge_identity_db(db_path: &Path, index: usize) -> Result<bool, String> {
         .transaction()
         .map_err(|e| format!("could not start clearing the saved free sign-in: {e}"))?;
     exec_or_zero(&tx, "DELETE FROM credential WHERE integration_id = 'opencode'")?;
-    let accounts = exec_or_zero(&tx, "DELETE FROM account WHERE url LIKE '%opencode.ai%'")?;
-    let controls = exec_or_zero(
-        &tx,
-        "DELETE FROM control_account WHERE url LIKE '%opencode.ai%'",
-    )?;
-    if accounts > 0 || controls > 0 {
-        let _ = exec_or_zero(
-            &tx,
-            "UPDATE account_state SET active_account_id = NULL, active_org_id = NULL",
-        );
+    let mut deleted_account_ids: Vec<String> = Vec::new();
+    for row in &account {
+        if let Some(id) = row["id"].as_str() {
+            match tx.execute("DELETE FROM account WHERE id = ?1", [id]) {
+                Ok(_) => deleted_account_ids.push(id.to_owned()),
+                Err(err) if err.to_string().contains("no such table") => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+    }
+    for row in &control_account {
+        if let (Some(email), Some(url)) = (row["email"].as_str(), row["url"].as_str()) {
+            match tx.execute(
+                "DELETE FROM control_account WHERE email = ?1 AND url = ?2",
+                [email, url],
+            ) {
+                Ok(_) => {}
+                Err(err) if err.to_string().contains("no such table") => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+    }
+    for id in &deleted_account_ids {
+        match tx.execute(
+            "UPDATE account_state SET active_account_id = NULL, active_org_id = NULL WHERE active_account_id = ?1",
+            [id],
+        ) {
+            Ok(_) => {}
+            Err(err) if err.to_string().contains("no such table") => {}
+            Err(err) => return Err(err.to_string()),
+        }
     }
     tx.commit()
         .map_err(|e| format!("could not finish clearing the saved free sign-in: {e}"))?;
@@ -2850,7 +2899,7 @@ pub(crate) fn egress_alive(prefs: &Prefs) -> bool {
 #[cfg(windows)]
 pub(crate) fn install_warp(step: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
     step("Downloading Cloudflare WARP (about 69 MB)…");
-    let msi = std::env::temp_dir().join(MSI_NAME);
+    let msi = std::env::temp_dir().join(format!("{}-{MSI_NAME}", std::process::id()));
     let _ = std::fs::remove_file(&msi);
     let msi_s = msi.to_string_lossy().into_owned();
     let (code, _, stderr) = run_full(
@@ -2865,13 +2914,18 @@ pub(crate) fn install_warp(step: &mut dyn FnMut(&str)) -> Result<PathBuf, String
     step("Verifying the Cloudflare signature…");
     let quoted = ps_quote_single(&msi_s);
     let sig_script = format!(
-        "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath '{quoted}'; $s.Status; $s.SignerCertificate.Subject"
+        "$ErrorActionPreference='Stop'; \
+         $s=Get-AuthenticodeSignature -LiteralPath '{quoted}'; \
+         if ($s.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {{ exit 2 }}; \
+         $subj = if ($s.SignerCertificate) {{ $s.SignerCertificate.Subject }} else {{ '' }}; \
+         if ($subj -notmatch '(?:^|,\\s*)O=(\"?)(Cloudflare,\\s*Inc\\.)\\1(?:,|$)') {{ exit 3 }}; \
+         Write-Output 'VERIFIED'"
     );
-    let (_, sig_out) = run(
+    let (sig_code, sig_out, _) = run_full(
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", &sig_script],
     );
-    if !sig_out.contains("Valid") || !sig_out.contains("Cloudflare, Inc.") {
+    if sig_code != Some(0) || sig_out.trim() != "VERIFIED" {
         let _ = std::fs::remove_file(&msi);
         return Err("The downloaded installer did not pass Cloudflare signature verification.".into());
     }
@@ -3018,15 +3072,25 @@ fn job_install(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        brief, handshake_fresh, is_warp_owner, listening_pid, listening_pid_ss, parse_trace, sentence,
-        trace_ok,
+        brief, handshake_fresh, is_opencode_host, is_warp_owner, listening_pid, listening_pid_ss,
+        parse_trace, sentence, trace_ok,
     };
+
+    #[test]
+    fn matches_only_opencode_hosts() {
+        assert!(is_opencode_host("https://opencode.ai/account"));
+        assert!(is_opencode_host("https://api.opencode.ai/v1"));
+        assert!(!is_opencode_host("https://notopencode.ai/"));
+        assert!(!is_opencode_host("https://evil.example/?ref=opencode.ai"));
+        assert!(!is_opencode_host("not a url"));
+    }
 
     #[test]
     fn detects_port_owner_from_ss_output() {
         let sample = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n\
 LISTEN 0      4096   127.0.0.1:40000    0.0.0.0:*         users:((\"warp-svc\",pid=4321,fd=8))\n\
 LISTEN 0      128    127.0.0.1:40001    0.0.0.0:*         users:((\"nginx\",pid=9999,fd=6))\n\
+LISTEN 0      128    192.168.1.5:40002  0.0.0.0:*         users:((\"lan\",pid=7777,fd=5))\n\
 ESTAB  0      0      127.0.0.1:40000    127.0.0.1:52344   users:((\"curl\",pid=555,fd=3))\n";
         assert_eq!(listening_pid_ss(sample, 40000), Some(4321));
         assert_eq!(listening_pid_ss(sample, 40001), Some(9999));
@@ -3050,7 +3114,7 @@ ESTAB  0      0      127.0.0.1:40000    127.0.0.1:52344   users:((\"curl\",pid=5
 
     #[test]
     fn detects_port_owner_from_netstat() {
-        let sample = "Active Connections\r\n\r\n  Proto  Local Address          Foreign Address        State           PID\r\n  TCP    127.0.0.1:40000        0.0.0.0:0              LISTENING       4321\r\n  TCP    127.0.0.1:40001        0.0.0.0:0              LISTENING       9999\r\n  TCP    127.0.0.1:52344        127.0.0.1:40000        ESTABLISHED     555\r\n";
+        let sample = "Active Connections\r\n\r\n  Proto  Local Address          Foreign Address        State           PID\r\n  TCP    127.0.0.1:40000        0.0.0.0:0              LISTENING       4321\r\n  TCP    127.0.0.1:40001        0.0.0.0:0              LISTENING       9999\r\n  TCP    192.168.1.5:40002      0.0.0.0:0              LISTENING       7777\r\n  TCP    127.0.0.1:52344        127.0.0.1:40000        ESTABLISHED     555\r\n";
         assert_eq!(listening_pid(sample, 40000), Some(4321));
         assert_eq!(listening_pid(sample, 40001), Some(9999));
         assert_eq!(listening_pid(sample, 40002), None);
