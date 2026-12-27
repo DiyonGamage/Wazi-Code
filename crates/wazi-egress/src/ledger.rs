@@ -125,8 +125,14 @@ impl Ledger {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        self.save_at(path, now_ms())
+    }
+
+    pub fn save_at(&self, path: &Path, now: i64) -> Result<(), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
         let mut copy = self.clone();
-        copy.prune(now_ms());
+        copy.prune(now);
         let mut buckets = serde_json::Map::new();
         for (key, state) in &copy.buckets {
             buckets.insert(
@@ -156,7 +162,8 @@ impl Ledger {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("could not create the ledger folder: {e}"))?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, path).is_ok() {
             return Ok(());
         }
@@ -285,16 +292,26 @@ fn crate_label(ms: i64) -> String {
     format!("{t}")
 }
 
-/// Renders `HH:MM` local-independent UTC if no local-time helper is linked. Kept dependency-free:
-/// the caller's UI has the richer local formatter.
+/// Renders `YYYY-MM-DD HH:MM UTC` without extra dependencies so 24-hour quarantines remain
+/// unambiguous across midnight. The caller's UI has the richer local formatter.
 fn rune_time(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
-    let day = secs.div_euclid(86_400);
+    let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
     let hour = sod / 3600;
     let minute = (sod % 3600) / 60;
-    let _ = day;
-    format!("{hour:02}:{minute:02} UTC")
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
 #[cfg(test)]
@@ -343,7 +360,7 @@ mod tests {
         assert!(ledger.bucket_cooling_reason("198.51.100.7", now + 23 * 3_600_000).is_some());
         assert!(ledger.bucket_cooling_reason("198.51.100.7", now + 25 * 3_600_000).is_none());
         assert!(ledger.candidate_cooling(&candidate_key("http://a:8080"), now + 1000));
-        ledger.save(&path).unwrap();
+        ledger.save_at(&path, now).unwrap();
         let loaded = Ledger::load(&path);
         assert_eq!(loaded.buckets["203.0.113.9"], ledger.buckets["203.0.113.9"]);
         assert_eq!(loaded.buckets["198.51.100.7"], ledger.buckets["198.51.100.7"]);

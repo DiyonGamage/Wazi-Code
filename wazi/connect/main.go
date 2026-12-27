@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -62,9 +64,36 @@ func read() (State, error) {
 	}
 	return s, nil
 }
+func acquireFileLock(lockPath string) (func(), error) {
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 15*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("Saved connections are busy. Try again in a moment.")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func update(fn func(*State)) error {
 	lock.Lock()
 	defer lock.Unlock()
+	unlockFile, e := acquireFileLock(file + ".lock")
+	if e != nil {
+		return e
+	}
+	defer unlockFile()
 	s, e := read()
 	if e != nil {
 		return e
@@ -84,9 +113,12 @@ func update(fn func(*State)) error {
 	}
 	defer os.Remove(tmp.Name())
 	_, e = tmp.Write(b)
-	tmp.Close()
+	closeErr := tmp.Close()
 	if e != nil {
 		return e
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	return os.Rename(tmp.Name(), file)
 }
@@ -119,8 +151,15 @@ func run(name string, args ...string) (string, error) {
 	b, e := c.Output()
 	return strings.TrimSpace(string(b)), e
 }
+func cliExeName() string {
+	if runtime.GOOS == "windows" {
+		return "opencode-cli.exe"
+	}
+	return "opencode-cli"
+}
+
 func register() error {
-	_, e := run("opencode-cli.exe", "mcp", "add", "--global", "wazi_connect", "--", exe, "serve")
+	_, e := run(cliExeName(), "mcp", "add", "--global", "wazi_connect", "--", exe, "serve")
 	if e != nil {
 		return errors.New("OpenCode could not add wazi_connect. Check global MCP settings and the extracted folder.")
 	}
@@ -142,12 +181,41 @@ func main() {
 		notice("Wazi Connect", err.Error(), false)
 	}
 }
-func result(id any, r any) {
-	json.NewEncoder(os.Stdout).Encode(M{"jsonrpc": "2.0", "id": id, "result": r})
+var outMu sync.Mutex
+
+func writeJSON(v M) {
+	outMu.Lock()
+	defer outMu.Unlock()
+	_ = json.NewEncoder(os.Stdout).Encode(v)
 }
+
+func result(id any, r any) {
+	writeJSON(M{"jsonrpc": "2.0", "id": id, "result": r})
+}
+
+func stringifyArgs(raw map[string]any) (map[string]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		switch val := v.(type) {
+		case string:
+			out[k] = val
+		case json.Number:
+			out[k] = val.String()
+		default:
+			return nil, errors.New("Invalid parameters. Use strings or numbers.")
+		}
+	}
+	return out, nil
+}
+
 func serve() {
 	scan := bufio.NewScanner(os.Stdin)
 	scan.Buffer(make([]byte, 65536), 2<<20)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for scan.Scan() {
 		var q struct {
 			ID     any
@@ -155,11 +223,21 @@ func serve() {
 			Params struct {
 				ProtocolVersion string
 				Name            string
-				Arguments       map[string]string
+				Arguments       map[string]any
 			}
 		}
-		if e := json.Unmarshal(scan.Bytes(), &q); e != nil {
-			json.NewEncoder(os.Stdout).Encode(M{"jsonrpc": "2.0", "id": q.ID, "error": M{"code": -32602, "message": "Invalid parameters. Use strings."}})
+		dec := json.NewDecoder(bytes.NewReader(scan.Bytes()))
+		dec.UseNumber()
+		if e := dec.Decode(&q); e != nil {
+			var probe struct{ ID any }
+			_ = json.Unmarshal(scan.Bytes(), &probe)
+			if probe.ID != nil || q.ID != nil {
+				id := probe.ID
+				if id == nil {
+					id = q.ID
+				}
+				writeJSON(M{"jsonrpc": "2.0", "id": id, "error": M{"code": -32700, "message": "Parse error"}})
+			}
 			continue
 		}
 		if q.ID == nil {
@@ -190,18 +268,34 @@ func serve() {
 			}
 			result(q.ID, M{"tools": list})
 		case "tools/call":
-			out, e := call(q.Params.Name, q.Params.Arguments)
+			args, e := stringifyArgs(q.Params.Arguments)
 			if e != nil {
-				out = e.Error()
+				writeJSON(M{"jsonrpc": "2.0", "id": q.ID, "error": M{"code": -32602, "message": e.Error()}})
+				continue
 			}
-			result(q.ID, M{"isError": e != nil, "content": []M{{"type": "text", "text": out}}})
+			id, name := q.ID, q.Params.Name
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				out, err := call(name, args)
+				if err != nil {
+					out = err.Error()
+				}
+				result(id, M{"isError": err != nil, "content": []M{{"type": "text", "text": out}}})
+			}()
 		default:
-			json.NewEncoder(os.Stdout).Encode(M{"jsonrpc": "2.0", "id": q.ID, "error": M{"code": -32601, "message": "Unknown method"}})
+			writeJSON(M{"jsonrpc": "2.0", "id": q.ID, "error": M{"code": -32601, "message": "Unknown method"}})
 		}
+	}
+	if err := scan.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "Wazi Connect input error:", err)
 	}
 }
 func get(url, token string) ([]byte, error) {
-	req, e := http.NewRequest("GET", url, nil)
+	return getContext(context.Background(), url, token)
+}
+func getContext(ctx context.Context, url, token string) ([]byte, error) {
+	req, e := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if e != nil {
 		return nil, errors.New("Invalid request")
 	}

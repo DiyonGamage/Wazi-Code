@@ -77,16 +77,45 @@ impl ProxyPool {
             return false;
         }
         self.entries.iter().any(|entry| {
-            if let Some((prefix, suffix)) = entry.split_once(SESSION_PLACEHOLDER) {
-                active.starts_with(prefix)
-                    && active.ends_with(suffix)
-                    && active.len() > prefix.len() + suffix.len()
-                    && !active[prefix.len()..active.len() - suffix.len()]
-                        .contains(['/', '@', ' ', '\r', '\n'])
-                    && ProxySpec::parse(active).is_ok()
-            } else {
-                entry == active
+            if !entry.contains(SESSION_PLACEHOLDER) {
+                return entry == active;
             }
+            if ProxySpec::parse(active).is_err() {
+                return false;
+            }
+            let parts: Vec<&str> = entry.split(SESSION_PLACEHOLDER).collect();
+            let (Some(prefix), Some(suffix)) = (parts.first(), parts.last()) else {
+                return false;
+            };
+            if !active.starts_with(prefix) || !active.ends_with(suffix) {
+                return false;
+            }
+            let Some(rest) = active
+                .get(prefix.len()..active.len().saturating_sub(suffix.len()))
+            else {
+                return false;
+            };
+            if parts.len() == 2 {
+                return !rest.is_empty() && !rest.contains(['/', '@', ' ', '\r', '\n']);
+            }
+            let middle = parts[1];
+            let mut search_from = 0usize;
+            while let Some(pos) = rest[search_from..].find(middle) {
+                let end = search_from + pos;
+                let token = &rest[..end];
+                if !token.is_empty()
+                    && !token.contains(['/', '@', ' ', '\r', '\n'])
+                    && entry.replace(SESSION_PLACEHOLDER, token) == active
+                {
+                    return true;
+                }
+                if middle.is_empty() {
+                    break;
+                }
+                let step = rest[end..].chars().next().map(char::len_utf8).unwrap_or(1);
+                search_from = end + step;
+            }
+            false
         })
     }
 
@@ -238,6 +267,17 @@ mod tests {
         let err = ProxyPool::parse("ftp://user:topsecret@host:21").unwrap_err();
         assert!(err.contains("line 1"), "{err}");
         assert!(!err.contains("topsecret"), "{err}");
+    }
+
+    #[test]
+    fn multi_placeholder_template_round_trips_accepts() {
+        let pool =
+            ProxyPool::parse("http://user-{session}:pass-{session}@gw.example:8080").unwrap();
+        let rendered = pool.initial(None, "tok42");
+        assert_eq!(rendered, "http://user-tok42:pass-tok42@gw.example:8080");
+        assert!(pool.accepts(&rendered));
+        assert!(!pool.accepts("http://user-tok42:pass-other@gw.example:8080"));
+        assert!(!pool.accepts("http://user-:pass-@gw.example:8080"));
     }
 
     #[test]

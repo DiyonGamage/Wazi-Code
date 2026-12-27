@@ -304,11 +304,25 @@ fn resolve_probe(cfg: &Config) -> Option<PathBuf> {
 }
 
 fn write_result(path: &Path, ok: bool, message: &str) {
+    write_result_with_relaunch(path, ok, message, "");
+}
+
+fn write_result_with_relaunch(path: &Path, ok: bool, message: &str, relaunch_error: &str) {
     let finished = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let payload = serde_json::json!({ "ok": ok, "message": message, "finishedAt": finished }).to_string();
+    let payload = if relaunch_error.is_empty() {
+        serde_json::json!({ "ok": ok, "message": message, "finishedAt": finished }).to_string()
+    } else {
+        serde_json::json!({
+            "ok": ok,
+            "message": message,
+            "relaunchError": relaunch_error,
+            "finishedAt": finished
+        })
+        .to_string()
+    };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -376,7 +390,6 @@ fn run(con: &mut Console, config_path: &Path) -> i32 {
         con.info("  OpenCode Zen counts free usage per network address bucket (IPv4 /32 or IPv6 /64) per UTC day; it resets at 00:00 UTC.");
         con.info("  Shared WARP, Tor, or proxy-pool exits may all be used up; wait for 00:00 UTC, add another exit to the proxy pool, or switch networks (for example a phone hotspot).");
     }
-    write_result(&cfg.result_path, ok, &message);
     if ok {
         match outcome.proxy_port {
             Some(port) => {
@@ -393,6 +406,7 @@ fn run(con: &mut Console, config_path: &Path) -> i32 {
             }
         }
     }
+    write_result(&cfg.result_path, ok, &message);
 
     con.blank();
     con.step("starting Wazi Code again...");
@@ -400,11 +414,8 @@ fn run(con: &mut Console, config_path: &Path) -> i32 {
         Ok(()) => con.ok("Wazi Code launch requested."),
         Err(err) => {
             con.bad(format!("Launch failed: {err}"));
-            write_result(
-                &cfg.result_path,
-                ok,
-                &format!("Wazi Code could not be reopened automatically ({err}). Open Wazi Code manually."),
-            );
+            let relaunch_msg = format!("Wazi Code could not be reopened automatically ({err}). Open Wazi Code manually.");
+            write_result_with_relaunch(&cfg.result_path, ok, &message, &relaunch_msg);
         }
     }
 

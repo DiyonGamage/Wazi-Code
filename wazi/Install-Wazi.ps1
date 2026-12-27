@@ -1,4 +1,4 @@
-# Per-user installation: copies the portable app to %LOCALAPPDATA%\Programs\Wazi Code,
+﻿# Per-user installation: copies the portable app to %LOCALAPPDATA%\Programs\Wazi Code,
 # creates Start menu and Desktop shortcuts, and optionally launches it.
 # No administrator rights and no development tools are required.
 [CmdletBinding()]
@@ -10,18 +10,27 @@ $files = @('Wazi Code.exe','Wazi Connect.exe','gh.exe','GitHub-CLI-LICENSE.txt',
 foreach ($file in $files) {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $file) -PathType Leaf)) { throw "Missing $file. Extract the whole ZIP first." }
 }
-if (Get-Process -Name 'Wazi Code' -ErrorAction SilentlyContinue) {
-    throw 'Wazi Code is currently running. Close it first, then run Install.bat again.'
+$dstPrefix = [System.IO.Path]::GetFullPath($dst).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+$running = Get-Process -Name 'Wazi Code','Wazi Connect','opencode-cli' -ErrorAction SilentlyContinue | Where-Object {
+    try {
+        $_.Path -and [System.IO.Path]::GetFullPath($_.Path).StartsWith($dstPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        $false
+    }
 }
-# Remove Windows "downloaded from the internet" marks so the installed unsigned
-# app does not trigger SmartScreen. (A code-signing certificate is the permanent
-# fix; this only clears the download mark on files you already chose to run.)
-Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+if ($running) {
+    $names = ($running.ProcessName | Select-Object -Unique) -join ', '
+    throw "Wazi Code ($names) is currently running. Close it first, then run Install.bat again."
+}
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
+# Remove Windows "downloaded from the internet" marks only on the explicit Wazi Code
+# files being installed — never recursively on unrelated files in the source folder.
 foreach ($file in $files) {
+    $from = Join-Path $PSScriptRoot $file
     $to = Join-Path $dst $file
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $to -Force
+    Copy-Item -LiteralPath $from -Destination $to -Force
+    Unblock-File -LiteralPath $to -ErrorAction SilentlyContinue
 }
 function New-WaziShortcut([string]$Path) {
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)

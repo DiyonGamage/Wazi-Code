@@ -611,7 +611,13 @@ fn tls_read(conn: &mut rustls::ClientConnection, tcp: &mut TcpStream, buf: &mut 
         if !conn.wants_read() {
             return Ok(0);
         }
-        let _ = conn.read_tls(tcp)?;
+        let n = conn.read_tls(tcp)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "HTTPS proxy closed the TLS connection unexpectedly",
+            ));
+        }
         conn.process_new_packets()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     }

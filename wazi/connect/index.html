@@ -76,7 +76,7 @@ function google(id,name){
  b.disabled=true;try{const res=await api("link",id,f?await f.text():"");done();let a=ext("Open Google sign-in",res.url);popup("Sign in with Google",[el("p","Finish in the new tab, then return here to check the connection."),a]);a.click()}finally{b.disabled=false}
  },"primary")])
 }
-function github(){popup("Connect GitHub",[el("p","Wazi uses the active GitHub CLI account or starts GitHub device sign-in. Connecting registers Wazi tools globally in OpenCode. The official CLI requests broader repository access than Wazi’s four read-only tools use."),el("p","Approve only a code shown here. GitHub CLI manages the login separately and may store it in its config file if Windows credential storage is unavailable.")],[btn("Continue with GitHub",async()=>{await api("link","github");done()},"primary")])}
+function github(){popup("Connect GitHub",[el("p","Wazi uses the active GitHub CLI account or starts GitHub device sign-in. Connecting registers Wazi tools globally in OpenCode. The official CLI requests broader repository access than Wazi’s six read-only tools use."),el("p","Approve only a code shown here. GitHub CLI manages the login separately and may store it in its config file if Windows credential storage is unavailable.")],[btn("Continue with GitHub",async()=>{await api("link","github");done()},"primary")])}
 function manage(id,name){
  const parts=[el("p","Choose which reads can return data to OpenCode and your model. Changes take effect on the next call. Reload configuration to refresh the visible tools.")]
  for(const t of state.tools.filter(x=>x.App==id)){
@@ -91,8 +91,10 @@ function manage(id,name){
 }
 function remote(id,name,url){
  let added=state.remote[id];const field=el("input");field.placeholder="https://example.com/mcp";field.value=url||"";field.readOnly=!!url
- popup(added?name:"Add "+name,[el("p","Third-party MCP server. Adding it changes your global OpenCode configuration. The server may offer write tools. Review its operator, permissions and access before connecting."),field,el("p","Use /mcp in Wazi to inspect live status or disable this server. Provider OAuth and administrator requirements vary.")],
- [btn(added?"Start sign-in":"Add to OpenCode",async()=>{if(!field.value.startsWith("https://"))throw Error("Enter a valid HTTPS URL");await api(added?"auth":"remote",id,field.value);done()},"primary")])
+ const btns=[]
+ if(added)btns.push(btn("Remove",async()=>{await api("remove_remote",id);done()}))
+ btns.push(btn(added?"Start sign-in":"Add to OpenCode",async()=>{const v=field.value.trim();if(!v.startsWith("https://"))throw Error("Enter a valid HTTPS URL");await api(added?"auth":"remote",id,v);done()},"primary"))
+ popup(added?name:"Add "+name,[el("p","Third-party MCP server. Adding it changes your global OpenCode configuration. The server may offer write tools. Review its operator, permissions and access before connecting."),field,el("p","Use /mcp in Wazi to inspect live status or disable this server. Provider OAuth and administrator requirements vary.")],btns)
 }
 function row(id,name,desc,icon,url){
  const account=state.accounts[id],added=state.remote[id],busy=state.busy[id]
@@ -144,15 +146,16 @@ async function templateSearch(){
 
 function render(){
  if(!state)return
+ const scrollY=window.scrollY,activeKey=document.activeElement?.dataset?.focusKey||document.activeElement?.id||""
  for(let k of ["apps","linked","market","templates"])$(k).className=k==mode?"on":"quiet"
  const l=$("list"),f=$("foot");l.replaceChildren();f.replaceChildren()
  document.querySelector("h1").textContent=mode==="templates"?"Project starters":"Connectors"
  document.querySelector(".lead").textContent=mode==="templates"?"Explore a GitHub project or copy a review prompt into your chat.":"Choose what Wazi can read. You control access to each built-in tool."
  $("find").placeholder=mode=="templates"?"Search templates":"Search connectors"
  $("find").setAttribute("aria-label",$("find").placeholder)
- if(mode=="templates"){gallery(l,f);return}
+ if(mode=="templates"){gallery(l,f);window.scrollTo(0,scrollY);return}
  let items=mode=="apps"?local:mode=="market"?more:[...local,...more].filter(x=>state.accounts[x[0]])
- if(mode=="market")for(let [id,url] of Object.entries(state.remote))if(!state.apps[id])items.push([id,new URL(url).hostname,url,"↗"])
+ if(mode=="market")for(let [id,url] of Object.entries(state.remote))if(!state.apps[id]){let host=url;try{host=new URL(url).hostname}catch{}items.push([id,host,url,"↗"])}
  for(let [id,n,d,i] of items)if((n+" "+d).toLowerCase().includes(q.toLowerCase()))l.append(row(id,n,d,i,state.apps[id]||state.remote[id]))
  if(mode=="market"){
  for(let r of results)l.append(row(r.id,r.name,r.desc.slice(0,95)+" · "+r.url,"↗",r.url))
@@ -161,11 +164,14 @@ function render(){
  }else f.append(el("p","Built-in tools start with Ask each time. After connecting, run Reload configuration in Wazi’s command palette, then check /mcp."))
  if(!l.children.length)l.append(el("div",mode=="linked"?"No linked accounts yet. Choose Apps to get started.":"No matches. Try another name or search the registry.","item hint"))
  if(state.notes.setup)f.append(el("small",state.notes.setup,"info"))
+ window.scrollTo(0,scrollY)
+ if(activeKey&&$(activeKey))$(activeKey).focus({preventScroll:true})
 }
-async function search(){let term=q;status="Searching…";render();try{let data=await api("registry","",q);if(term!==q||mode!=="market")return;results=data;status=results.length+" public HTTPS results. Check the domain before adding a server."}catch(e){status=e.message}render()}
+let marketRequest=0
+async function search(){const id=++marketRequest,term=q;status="Searching…";render();try{let data=await api("registry","",term);if(id!==marketRequest||term!==q||mode!=="market")return;results=data;status=results.length+" public HTTPS results. Check the domain before adding a server."}catch(e){if(id!==marketRequest||term!==q||mode!=="market")return;status=e.message}render()}
 async function refresh(){if(refreshing)return;refreshing=true;try{const r=await api("status");let snap=JSON.stringify(r);if(snap!==last){last=snap;state=r;render()}
  for(let id of Object.keys(r.accounts)){if(!checked.has(id)){checked.add(id);if(!r.notes[id]&&!r.busy[id])await api("check",id)}}}catch(e){say("Connectors session ended. Open it again in Wazi.")}finally{refreshing=false}}
-for(let k of ["apps","linked","market","templates"])$(k).onclick=()=>{request++;mode=k;q="";results=[];status="";$("find").value="";render()}
+for(let k of ["apps","linked","market","templates"])$(k).onclick=()=>{request++;marketRequest++;mode=k;q="";results=[];status="";$("find").value="";render()}
 $("find").oninput=e=>{q=e.target.value.trim();results=[];status="";render()}
 $("find").onkeydown=e=>{if(e.key=="Enter"&&mode=="market")search();else if(e.key=="Enter"&&mode=="templates")templateSearch()}
 $("guide").onclick=()=>popup("Using connectors",[el("p","Connect a service, then use Reload configuration in the Wazi command palette. Open /mcp to check the wazi_connect server. Restart Wazi if your model still cannot see its tools."),el("p","Connected lists built-in accounts. Remote servers appear in MCP directory. OpenCode manages their credentials and permissions."),el("p","Moved Wazi? Register the current folder again. This updates the global wazi_connect entry.")],[btn("Register this folder",async()=>{await api("register");done()})])

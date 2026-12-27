@@ -72,6 +72,7 @@ struct RouterState {
     watch_rx: Option<Receiver<bool>>,
     proxy_edit: TextEdit,
     tor_port_edit: TextEdit,
+    tor_port_invalid: bool,
     wg_edit: TextEdit,
     /// Shared IP-rotation cooldown (Cloudflare refused a new registration), refreshed by `poll`.
     /// Only Cloudflare WARP uses this cooldown; Tor and Proxy Pool rotations are not gated by it.
@@ -375,6 +376,16 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     if outcome.ok && outcome.enable_routing {
                         state.prefs.enabled = true;
                     }
+                    // Only clear deactivation state once the deactivate job actually succeeded;
+                    // if the user cancelled elevation or removal failed, keep the tunnel and
+                    // restore metadata so they can retry.
+                    if deactivate && outcome.ok {
+                        state.prefs.enabled = false;
+                        state.prefs.trusted_restore = 0;
+                        state.prefs.wg_started = false;
+                        state.prefs.wg_tunnel.clear();
+                        state.proxy_alive = None;
+                    }
                     // WARP trusted-network toggles Wazi switched off so WARP stays connected on
                     // this network: remember them so Routing off restores them later.
                     if outcome.trusted_changed != 0 {
@@ -399,10 +410,8 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                                 state.prefs.proxy_active = disk.proxy_active;
                                 save = true;
                             }
-                            if state.prefs.persisted_proxy_active().is_none()
-                                && state.prefs.ensure_proxy_active().is_ok()
-                            {
-                                save = true;
+                            if state.prefs.persisted_proxy_active().is_none() {
+                                let _ = state.prefs.ensure_proxy_active();
                             }
                         }
                     }
@@ -467,7 +476,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     crate::status_toast::fail(s, "Egress router", &outcome.summary);
                 }
                 let routing_on = s.kernel.slots.get(&STATE).prefs.enabled;
-                if outcome.restart_engine && (deactivate || routing_on) {
+                if outcome.restart_engine && ((deactivate && outcome.ok) || routing_on) {
                     if restart_engine(s) {
                         crate::status_toast::say(
                             s,
@@ -574,7 +583,13 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
         // A successful rotation clears the hold. If a limit hit shows up again within the
         // stability window, the new route is limited too: count it as a misfire so repeated
         // relapses back off instead of rotating forever.
-        if hold.is_some() && state.last_hold != hold && state.counted_hold != hold {
+        if state.prefs.enabled
+            && state.prefs.auto
+            && state.prefs.rotatable()
+            && hold.is_some()
+            && state.last_hold != hold
+            && state.counted_hold != hold
+        {
             state.counted_hold = hold;
             if state.last_ok && now.saturating_sub(state.last_auto_ms) < AUTO_STABLE_MS {
                 state.auto_failures = state.auto_failures.saturating_add(1);
@@ -1002,16 +1017,28 @@ fn card(s: &App, p: &Pal) -> El {
                     .on_edit_opt(|s: &mut App| Some(&mut s.kernel.slots.get_mut(&STATE).tor_port_edit))
                     .on_change(|s: &mut App, _tx: &mut Tx| {
                         let state = s.kernel.slots.get_mut(&STATE);
-                        if let Ok(port) = state.tor_port_edit.text.trim().parse::<u16>()
+                        let raw = state.tor_port_edit.text.trim();
+                        if let Ok(port) = raw.parse::<u16>()
                             && port != 0
                         {
+                            state.tor_port_invalid = false;
                             state.prefs.tor_port = port;
                             save_prefs(&state.prefs);
+                        } else {
+                            state.tor_port_invalid = !raw.is_empty();
                         }
                     })
                     .build(k)
                     .key("wazi-egress-tor-port"),
             );
+            if state.tor_port_invalid {
+                card = card.child(
+                    text("Enter a port number between 1 and 65535 (keeping previous port).")
+                        .font(widgets::BODY)
+                        .color(p.warning)
+                        .wrap(),
+                );
+            }
         }
         Backend::WireGuard => {
             card = card.child(
@@ -1142,13 +1169,7 @@ fn card(s: &App, p: &Pal) -> El {
                     } else {
                         None
                     };
-                    state.prefs.enabled = false;
-                    state.prefs.trusted_restore = 0;
-                    state.prefs.wg_started = false;
-                    state.prefs.wg_tunnel.clear();
-                    state.proxy_alive = None;
                     state.watch_rx = None;
-                    save_prefs(&state.prefs);
                     (restore, wireguard)
                 };
                 if spawn_job(s, Job::Deactivate { restore_trusted: restore, wireguard }) {
