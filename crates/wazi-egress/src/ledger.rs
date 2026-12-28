@@ -25,6 +25,7 @@ pub const CANDIDATE_MAX_COOLDOWN_MS: i64 = 10 * 60_000;
 const MAX_BUCKETS: usize = 512;
 const MAX_CANDIDATES: usize = 256;
 
+#[allow(clippy::disallowed_methods)] // zero-dep helper crate; uses std wall clock without depending on opencode-platform/kernel
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -184,7 +185,7 @@ impl Ledger {
                 .iter()
                 .map(|(key, state)| (key.clone(), state.last_seen_ms))
                 .collect();
-            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            entries.sort_by_key(|a| std::cmp::Reverse(a.1));
             let keep: std::collections::BTreeSet<String> =
                 entries.into_iter().take(MAX_BUCKETS).map(|(key, _)| key).collect();
             self.buckets.retain(|key, _| keep.contains(key));
@@ -196,7 +197,7 @@ impl Ledger {
                 .iter()
                 .map(|(key, state)| (key.clone(), state.last_failure_ms))
                 .collect();
-            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            entries.sort_by_key(|a| std::cmp::Reverse(a.1));
             let keep: std::collections::BTreeSet<String> =
                 entries.into_iter().take(MAX_CANDIDATES).map(|(key, _)| key).collect();
             self.candidates.retain(|key, _| keep.contains(key));
@@ -288,8 +289,7 @@ fn query_candidate_limit(key: &str, item: &Value, ledger: &mut Ledger) {
 }
 
 fn crate_label(ms: i64) -> String {
-    let t = rune_time(ms);
-    format!("{t}")
+    rune_time(ms)
 }
 
 /// Renders `YYYY-MM-DD HH:MM UTC` without extra dependencies so 24-hour quarantines remain

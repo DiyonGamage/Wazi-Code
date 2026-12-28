@@ -178,6 +178,7 @@ impl ProxyPool {
 /// Generates an unpredictable-enough per-session token without extra dependencies: wall clock
 /// nanoseconds, process id, a process-wide counter, and a mixer. Only printable URL-safe hex is
 /// returned so it can be substituted anywhere in a provider's template.
+#[allow(clippy::disallowed_methods)] // zero-dep helper crate; uses std wall clock without depending on opencode-platform/kernel
 pub fn new_session_token() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
