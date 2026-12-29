@@ -172,6 +172,169 @@ pub fn unwrap_error(message: &str) -> String {
     }
 }
 
+/// How a provider step failure is shown in the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureClass {
+    ContentFilter,
+    ContextOverflow,
+    Auth,
+    RateLimit,
+    Network,
+    Provider,
+    Unknown,
+}
+
+/// Classifies a failed step from its wire `kind`, HTTP `status`, and message text.
+/// The text checks are fallbacks for providers and gateways that re-label a refusal
+/// as a generic `invalid_request_error` or `server_error`.
+pub fn classify_failure(kind: &str, status: Option<u16>, message: &str) -> FailureClass {
+    let text = message.to_ascii_lowercase();
+    let throttle = kind == "provider.rate-limit" || status == Some(429);
+    if kind == "provider.content-filter"
+        || [
+            "blocked by content filter",
+            "content filter",
+            "content_filter",
+            "content policy",
+            "content_policy",
+            "content-policy",
+            "blocked by safety",
+            "safety system",
+            "moderation_blocked",
+            "moderation block",
+            "usage policy",
+            "responsibleaipolicyviolation",
+            "datainspectionfailed",
+            "data_inspection_failed",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
+    {
+        return FailureClass::ContentFilter;
+    }
+    if !throttle
+        && [
+            "context_length_exceeded",
+            "model_context_window_exceeded",
+            "context window",
+            "context length",
+            "prompt is too long",
+            "prompt too long",
+            "input is too long",
+            "too many tokens",
+            "exceeds maximum context",
+            "exceeds the limit of",
+            "request_too_large",
+            "payload too large",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
+    {
+        return FailureClass::ContextOverflow;
+    }
+    if kind == "provider.auth" || matches!(status, Some(401 | 403)) {
+        return FailureClass::Auth;
+    }
+    if kind == "provider.transport"
+        || kind == "provider.timeout"
+        || [
+            "cert_not_yet_valid",
+            "certificate",
+            "tls",
+            "ssl ",
+            "ssl:",
+            "dns ",
+            "connection refused",
+            "connection reset",
+            "timed out",
+            "timeout",
+            "network is unreachable",
+            "failed to lookup address",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
+    {
+        return FailureClass::Network;
+    }
+    if throttle || text.contains("rate limit") || text.contains("too many requests") {
+        return FailureClass::RateLimit;
+    }
+    if kind.starts_with("provider.") {
+        return FailureClass::Provider;
+    }
+    FailureClass::Unknown
+}
+
+/// Removes transport wrappers a gateway adds around the provider's own message and
+/// bounds it to a short single line.
+fn clean_error_message(message: &str) -> String {
+    let mut text = message.trim();
+    if let Some(rest) = text.strip_prefix("Upstream request failed:") {
+        text = rest.trim_start();
+    }
+    if let Some(rest) = text.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let tag = &rest[..end];
+        if !tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            text = rest[end + 1..].trim_start();
+        }
+    }
+    if let Some(rest) = text.strip_prefix("invalid_request_error:") {
+        text = rest.trim_start();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = false;
+    for ch in text.chars() {
+        let space = ch.is_whitespace();
+        if space && last_space {
+            continue;
+        }
+        out.push(if space { ' ' } else { ch });
+        last_space = space;
+    }
+    let out = out.trim();
+    if out.chars().count() > 220 {
+        let mut short: String = out.chars().take(219).collect();
+        short.push('\u{2026}');
+        short
+    } else {
+        out.to_owned()
+    }
+}
+
+fn failure_title_body(class: FailureClass) -> Option<(&'static str, &'static str)> {
+    use opencode_i18n::t;
+    Some(match class {
+        FailureClass::ContentFilter => (t!("rune.wazi.error.blocked.title"), t!("rune.wazi.error.blocked.body")),
+        FailureClass::ContextOverflow => (t!("rune.wazi.error.context.title"), t!("rune.wazi.error.context.body")),
+        FailureClass::Auth => (t!("rune.wazi.error.auth.title"), t!("rune.wazi.error.auth.body")),
+        FailureClass::RateLimit => (t!("rune.wazi.error.rateLimit.title"), t!("rune.wazi.error.rateLimit.body")),
+        FailureClass::Network => (t!("rune.wazi.error.network.title"), t!("rune.wazi.error.network.body")),
+        FailureClass::Provider => (t!("rune.wazi.error.provider.title"), t!("rune.wazi.error.provider.body")),
+        FailureClass::Unknown => return None,
+    })
+}
+
+/// User-facing copy for a failed step. Known classes become a concise title and
+/// explanation; unknown failures keep a cleaned, bounded message instead of the raw
+/// upstream envelope.
+fn failure_copy(class: FailureClass, raw: &str) -> String {
+    if let Some((title, body)) = failure_title_body(class) {
+        return format!("{title}: {body}");
+    }
+    let detail = clean_error_message(&unwrap_error(raw));
+    if detail.is_empty() {
+        format!(
+            "{}: {}",
+            opencode_i18n::t!("rune.wazi.error.unknown.title"),
+            opencode_i18n::t!("rune.wazi.error.unknown.body")
+        )
+    } else {
+        format!("{}: {detail}", opencode_i18n::t!("rune.wazi.error.unknown.title"))
+    }
+}
+
 /// A message with what's before its first colon in bold, as `SessionErrorMessage` sets it.
 fn titled(p: &Pal, message: &str) -> El {
     let mut t = text(message.to_owned()).key("message").font(UI).color(p.text);
@@ -464,7 +627,12 @@ pub fn error<S: TimelineHost>(s: &S, p: &Pal, a: &Assistant) -> El {
         });
         return status_line::<S>(p, words, action.into_iter().collect());
     }
-    let message = unwrap_error(a.failure().map_or(a.error().unwrap_or(""), |f| f.message.as_str()));
+    let (kind, status, raw) = match a.failure() {
+        Some(f) => (f.kind.as_str(), f.status, f.message.as_str()),
+        None => ("", None, a.error().unwrap_or("")),
+    };
+    let class = classify_failure(kind, status, raw);
+    let message = failure_copy(class, raw);
     row().key("error").w_full().gap(8.0).role("alert").label(message.clone()).child(mark(p)).child(titled(p, &message))
 }
 
@@ -472,7 +640,11 @@ fn retry_copy_secs(r: &Retry, secs: i64) -> (String, String) {
     let message = if r.message.contains("exceeded your current quota") && r.message.contains("gemini") {
         opencode_i18n::t!("ui.sessionTurn.retry.geminiHot").to_owned()
     } else {
-        unwrap_error(&r.message)
+        let class = classify_failure("", None, &r.message);
+        match failure_title_body(class) {
+            Some((title, _)) => title.to_owned(),
+            None => clean_error_message(&unwrap_error(&r.message)),
+        }
     };
     let info = if secs > 0 {
         opencode_i18n::plural!("ui.sessionTurn.retry.attemptWaiting", secs, attempt = r.attempt)
@@ -700,4 +872,84 @@ fn switched_divider<S: TimelineHost>(
 /// The session a notice row draws in: the open one.
 fn session_of<S: TimelineHost>(s: &S) -> &str {
     s.active_session_id().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_filter_is_classified_from_wire_kind_or_wrapped_text() {
+        assert_eq!(
+            classify_failure("provider.content-filter", Some(400), "blocked"),
+            FailureClass::ContentFilter
+        );
+        let screenshot = "Upstream request failed: [invalid_request_error] Request blocked by content filter: Request blocked by safety: Blocked";
+        assert_eq!(classify_failure("provider.internal", Some(400), screenshot), FailureClass::ContentFilter);
+        assert_eq!(classify_failure("", None, screenshot), FailureClass::ContentFilter);
+        assert_eq!(
+            classify_failure("provider.invalid-request", Some(400), "Output blocked by content filtering policy"),
+            FailureClass::ContentFilter
+        );
+        assert_eq!(
+            classify_failure(
+                "provider.invalid-request",
+                Some(400),
+                "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+            ),
+            FailureClass::ContentFilter
+        );
+    }
+
+    #[test]
+    fn content_filter_copy_never_shows_the_upstream_wrapper() {
+        let raw = "Upstream request failed: [invalid_request_error] Request blocked by content filter: Request blocked by safety: Blocked";
+        let class = classify_failure("provider.internal", Some(400), raw);
+        let copy = failure_copy(class, raw);
+        assert!(copy.starts_with("Blocked by provider: "), "{copy}");
+        assert!(!copy.contains("Upstream request failed"), "{copy}");
+        assert!(!copy.contains("invalid_request_error"), "{copy}");
+        assert_eq!(failure_title_body(class), Some((opencode_i18n::t!("rune.wazi.error.blocked.title"), opencode_i18n::t!("rune.wazi.error.blocked.body"))));
+    }
+
+    #[test]
+    fn context_overflow_wins_over_generic_provider_errors_but_not_throttles() {
+        assert_eq!(
+            classify_failure("provider.invalid-request", Some(400), "prompt is too long: 210000 tokens"),
+            FailureClass::ContextOverflow
+        );
+        assert_eq!(
+            classify_failure("provider.invalid-request", None, "context_length_exceeded"),
+            FailureClass::ContextOverflow
+        );
+        // A 429 throttle must stay a rate limit even when its wording mentions tokens.
+        assert_eq!(
+            classify_failure("", Some(429), "too many tokens per day, please wait"),
+            FailureClass::RateLimit
+        );
+    }
+
+    #[test]
+    fn auth_network_and_provider_classes_have_compact_copy() {
+        assert_eq!(classify_failure("provider.auth", Some(401), "bad key"), FailureClass::Auth);
+        assert_eq!(
+            classify_failure("", None, "CERT_NOT_YET_VALID: certificate is not yet valid"),
+            FailureClass::Network
+        );
+        assert_eq!(classify_failure("provider.transport", None, "connect failed"), FailureClass::Network);
+        assert_eq!(classify_failure("provider.internal", Some(500), "internal"), FailureClass::Provider);
+        assert_eq!(classify_failure("provider.rate-limit", Some(429), "slow down"), FailureClass::RateLimit);
+        assert_eq!(classify_failure("", None, "something odd"), FailureClass::Unknown);
+    }
+
+    #[test]
+    fn unknown_copy_strips_gateway_wrappers_and_bounds_length() {
+        let raw = "Upstream request failed: [invalid_request_error] invalid_request_error: bad max_tokens";
+        assert_eq!(failure_copy(FailureClass::Unknown, raw), "Request failed: bad max_tokens");
+        let long = format!("Upstream request failed: {}", "x".repeat(400));
+        let copy = failure_copy(FailureClass::Unknown, &long);
+        assert!(copy.starts_with("Request failed: xxx"), "{copy}");
+        assert!(copy.ends_with('\u{2026}'), "{copy}");
+        assert!(copy.chars().count() <= 220 + "Request failed: ".chars().count(), "{copy}");
+    }
 }

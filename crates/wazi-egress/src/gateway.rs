@@ -27,9 +27,11 @@ const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const DRAIN_IDLE_MS: u64 = 100;
 /// How often the reaper looks for idle old-generation connections.
 const REAPER_INTERVAL_MS: u64 = 100;
-const ACCEPT_POLL_MS: u64 = 4;
 const TLS_PUMP_IDLE_MS: u64 = 1;
 const PUMP_BUFFER: usize = 64 * 1024;
+/// Per-direction relay buffer for plain tunnels. 64 KiB (matching `PUMP_BUFFER`) keeps long
+/// streams to a fraction of the syscalls a 16 KiB loop makes on Windows.
+const COPY_BUFFER: usize = 64 * 1024;
 
 struct RouteState {
     generation: u64,
@@ -104,9 +106,8 @@ impl Gateway {
         let local = listener
             .local_addr()
             .map_err(|err| format!("could not read the local egress gateway address: {err}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|err| format!("could not configure the local egress gateway listener: {err}"))?;
+        // The accept thread blocks in `accept` (no idle polling): new tunnels are picked up the
+        // moment they arrive, and `shutdown` wakes the thread with one loopback connection.
         let state = Arc::new(State {
             route: Mutex::new(RouteState { generation: 0, upstream: None }),
             conns: Mutex::new(HashMap::new()),
@@ -119,9 +120,12 @@ impl Gateway {
         thread::Builder::new()
             .name("wazi-egress-gateway".into())
             .spawn(move || {
-                while !accept_stop.load(Ordering::Relaxed) {
+                loop {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if accept_stop.load(Ordering::Acquire) {
+                                break;
+                            }
                             // On Windows an accepted socket can inherit the listener's non-blocking
                             // mode; switch the connection back to blocking I/O.
                             let _ = stream.set_nonblocking(false);
@@ -137,10 +141,13 @@ impl Gateway {
                                     let _ = handle_client(stream, state, generation, upstream);
                                 });
                         }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if accept_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
                         }
-                        Err(_) => thread::sleep(Duration::from_millis(20)),
                     }
                 }
             })
@@ -228,7 +235,10 @@ impl Gateway {
     /// Stops the listener and immediately closes all connections (used when routing is turned
     /// off).
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // Wake the accept thread blocked in `accept`: it sees the stop flag on the next loop
+        // check, drops this connection unread and exits (closing the listener).
+        let _ = TcpStream::connect_timeout(&self.local, Duration::from_millis(250));
         {
             let mut route = self.state.lock_route();
             route.generation = route.generation.saturating_add(1);
@@ -731,7 +741,7 @@ fn relay_plain(
 }
 
 fn copy_loop(reader: &mut TcpStream, writer: &mut TcpStream, activity: &AtomicU64) {
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; COPY_BUFFER];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,

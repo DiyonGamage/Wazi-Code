@@ -430,6 +430,15 @@ mod tests {
     }
 
     #[test]
+    fn never_treats_content_filter_or_safety_blocks_as_quota() {
+        let blocked = "Upstream request failed: [invalid_request_error] Request blocked by content filter: Request blocked by safety: Blocked";
+        assert_eq!(classify(false, blocked), Usage::Unverified);
+        assert_eq!(classify(false, "Request blocked by content filter"), Usage::Unverified);
+        assert_eq!(classify(false, "request blocked by safety: Blocked"), Usage::Unverified);
+        assert_eq!(classify(false, "content_filter: ResponsibleAIPolicyViolation"), Usage::Unverified);
+    }
+
+    #[test]
     fn classifies_non_ip_refusals_before_ip_blocks() {
         assert_eq!(
             classify(false, "403 Forbidden: FreeTierError: free tier is not available for this client"),
