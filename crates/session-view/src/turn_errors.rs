@@ -190,25 +190,30 @@ pub enum FailureClass {
 pub fn classify_failure(kind: &str, status: Option<u16>, message: &str) -> FailureClass {
     let text = message.to_ascii_lowercase();
     let throttle = kind == "provider.rate-limit" || status == Some(429);
+    // The text needles are fallbacks only, so a throttle is never re-labelled by a word inside
+    // the provider's own message: the guard the context-overflow arm already applies here too.
+    // Without it a `429` whose wording mentions the provider's "usage policy" reads as
+    // "Blocked by provider", and one that mentions a timeout reads as a network fault.
     if kind == "provider.content-filter"
-        || [
-            "blocked by content filter",
-            "content filter",
-            "content_filter",
-            "content policy",
-            "content_policy",
-            "content-policy",
-            "blocked by safety",
-            "safety system",
-            "moderation_blocked",
-            "moderation block",
-            "usage policy",
-            "responsibleaipolicyviolation",
-            "datainspectionfailed",
-            "data_inspection_failed",
-        ]
-        .iter()
-        .any(|needle| text.contains(needle))
+        || (!throttle
+            && [
+                "blocked by content filter",
+                "content filter",
+                "content_filter",
+                "content policy",
+                "content_policy",
+                "content-policy",
+                "blocked by safety",
+                "safety system",
+                "moderation_blocked",
+                "moderation block",
+                "usage policy",
+                "responsibleaipolicyviolation",
+                "datainspectionfailed",
+                "data_inspection_failed",
+            ]
+            .iter()
+            .any(|needle| text.contains(needle)))
     {
         return FailureClass::ContentFilter;
     }
@@ -237,22 +242,23 @@ pub fn classify_failure(kind: &str, status: Option<u16>, message: &str) -> Failu
     }
     if kind == "provider.transport"
         || kind == "provider.timeout"
-        || [
-            "cert_not_yet_valid",
-            "certificate",
-            "tls",
-            "ssl ",
-            "ssl:",
-            "dns ",
-            "connection refused",
-            "connection reset",
-            "timed out",
-            "timeout",
-            "network is unreachable",
-            "failed to lookup address",
-        ]
-        .iter()
-        .any(|needle| text.contains(needle))
+        || (!throttle
+            && [
+                "cert_not_yet_valid",
+                "certificate",
+                "tls",
+                "ssl ",
+                "ssl:",
+                "dns ",
+                "connection refused",
+                "connection reset",
+                "timed out",
+                "timeout",
+                "network is unreachable",
+                "failed to lookup address",
+            ]
+            .iter()
+            .any(|needle| text.contains(needle)))
     {
         return FailureClass::Network;
     }
@@ -636,11 +642,45 @@ pub fn error<S: TimelineHost>(s: &S, p: &Pal, a: &Assistant) -> El {
     row().key("error").w_full().gap(8.0).role("alert").label(message.clone()).child(mark(p)).child(titled(p, &message))
 }
 
+/// A retry carries only the message (`Retry` keeps no wire `kind` or HTTP `status`), so the
+/// throttle signal has to come from the wording itself. Without this the context-overflow needles
+/// match first and a `429` "too many tokens per day, please wait" countdown is titled
+/// "Conversation too long" while the user is actually rate limited. A wording that names the
+/// context explicitly stays an overflow.
+fn classify_retry_message(message: &str) -> FailureClass {
+    let text = message.to_ascii_lowercase();
+    const THROTTLE: [&str; 11] = [
+        "rate limit",
+        "rate-limit",
+        "ratelimit",
+        "too many requests",
+        "tokens per day",
+        "tokens per minute",
+        "requests per minute",
+        "requests per day",
+        "retry after",
+        "throttl",
+        "usage limit",
+    ];
+    const CONTEXT: [&str; 6] = [
+        "context",
+        "prompt is too long",
+        "prompt too long",
+        "input is too long",
+        "request_too_large",
+        "payload too large",
+    ];
+    if THROTTLE.iter().any(|needle| text.contains(needle)) && !CONTEXT.iter().any(|needle| text.contains(needle)) {
+        return FailureClass::RateLimit;
+    }
+    classify_failure("", None, message)
+}
+
 fn retry_copy_secs(r: &Retry, secs: i64) -> (String, String) {
     let message = if r.message.contains("exceeded your current quota") && r.message.contains("gemini") {
         opencode_i18n::t!("ui.sessionTurn.retry.geminiHot").to_owned()
     } else {
-        let class = classify_failure("", None, &r.message);
+        let class = classify_retry_message(&r.message);
         match failure_title_body(class) {
             Some((title, _)) => title.to_owned(),
             None => clean_error_message(&unwrap_error(&r.message)),
@@ -927,6 +967,73 @@ mod tests {
             classify_failure("", Some(429), "too many tokens per day, please wait"),
             FailureClass::RateLimit
         );
+    }
+
+    #[test]
+    fn throttle_status_wins_over_content_and_network_wording() {
+        assert_eq!(
+            classify_failure(
+                "provider.internal",
+                Some(429),
+                "Too many requests: this prompt violates our usage policy"
+            ),
+            FailureClass::RateLimit
+        );
+        assert_eq!(
+            classify_failure("provider.internal", Some(429), "429 timed out waiting for a free slot"),
+            FailureClass::RateLimit
+        );
+        assert_eq!(
+            classify_failure("provider.rate-limit", Some(429), "content_filter: ResponsibleAIPolicyViolation"),
+            FailureClass::RateLimit
+        );
+        // An explicit wire kind still names its own class, whatever the status says.
+        assert_eq!(classify_failure("provider.content-filter", Some(429), "blocked"), FailureClass::ContentFilter);
+        assert_eq!(classify_failure("provider.transport", Some(429), "connect failed"), FailureClass::Network);
+        // Without a throttle status the text fallbacks still label a real 400.
+        assert_eq!(
+            classify_failure("provider.invalid-request", Some(400), "blocked by safety system"),
+            FailureClass::ContentFilter
+        );
+        assert_eq!(
+            classify_failure("provider.invalid-request", Some(400), "TLS handshake timed out"),
+            FailureClass::Network
+        );
+    }
+
+    #[test]
+    fn retry_lines_label_a_throttle_as_rate_limit_not_context_overflow() {
+        let throttled = Retry {
+            attempt: 2,
+            at: 0,
+            message: "HTTP 429: too many tokens per day, please wait".to_owned(),
+        };
+        let (title, _) = retry_copy_secs(&throttled, 30);
+        assert_eq!(title, opencode_i18n::t!("rune.wazi.error.rateLimit.title"), "{title}");
+
+        let overflow = Retry {
+            attempt: 2,
+            at: 0,
+            message: "prompt is too long: 210000 tokens".to_owned(),
+        };
+        let (title, _) = retry_copy_secs(&overflow, 30);
+        assert_eq!(title, opencode_i18n::t!("rune.wazi.error.context.title"), "{title}");
+
+        let too_many_tokens = Retry {
+            attempt: 2,
+            at: 0,
+            message: "invalid_request_error: too many tokens in your prompt".to_owned(),
+        };
+        let (title, _) = retry_copy_secs(&too_many_tokens, 30);
+        assert_eq!(title, opencode_i18n::t!("rune.wazi.error.context.title"), "{title}");
+
+        let network = Retry {
+            attempt: 1,
+            at: 0,
+            message: "connection reset by peer".to_owned(),
+        };
+        let (title, _) = retry_copy_secs(&network, 5);
+        assert_eq!(title, opencode_i18n::t!("rune.wazi.error.network.title"), "{title}");
     }
 
     #[test]
