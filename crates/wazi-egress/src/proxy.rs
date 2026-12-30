@@ -43,7 +43,7 @@ impl ProxyScheme {
 }
 
 /// A parsed proxy URL. `PartialEq` includes credentials; use [`ProxySpec::redacted`] for display.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxySpec {
     pub scheme: ProxyScheme,
     /// Host without IPv6 brackets.
@@ -51,6 +51,20 @@ pub struct ProxySpec {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+/// `Debug` masks the password: a `{:?}` of a spec in a log or a panic message must not
+/// carry the credential, the way [`ProxySpec::redacted`] does for the UI.
+impl std::fmt::Debug for ProxySpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxySpec")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 impl ProxySpec {
@@ -67,7 +81,14 @@ impl ProxySpec {
             Some(index) => {
                 let raw = &trimmed[..index];
                 let scheme = ProxyScheme::parse(raw).ok_or_else(|| {
-                    format!("Unsupported proxy scheme '{raw}' (use http, https, socks5 or socks5h).")
+                    // Only echo the prefix back when it is actually a scheme token: without a
+                    // scheme, the text before `://` is usually part of a credential (`alice:http://pw@host`),
+                    // and an error naming it leaks it into the UI and the logs.
+                    if is_scheme_token(raw) {
+                        format!("Unsupported proxy scheme '{raw}' (use http, https, socks5 or socks5h).")
+                    } else {
+                        "The proxy URL should start with http://, https://, socks5:// or socks5h://.".to_owned()
+                    }
                 })?;
                 (scheme, &trimmed[index + 3..])
             }
@@ -112,6 +133,17 @@ impl ProxySpec {
             || password.as_deref().is_some_and(|p| p.len() > 255)
         {
             return Err("The proxy username or password is too long.".into());
+        }
+        // The check above ran on the raw URL, so `%0d%0a` decoded straight through into a
+        // credential carrying CRLF, NUL or ESC.
+        if username
+            .as_deref()
+            .is_some_and(|u| u.chars().any(|c| c.is_control()))
+            || password
+                .as_deref()
+                .is_some_and(|p| p.chars().any(|c| c.is_control()))
+        {
+            return Err("The proxy username or password contains control characters.".into());
         }
         Ok(Self { scheme, host, port, username, password })
     }
@@ -189,6 +221,10 @@ fn split_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), S
 }
 
 fn parse_port(text: &str) -> Result<u16, String> {
+    // `u16::from_str` accepts a leading `+`, so `host:+8080` parsed while no URL parser would.
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("The proxy port is not a number between 1 and 65535.".into());
+    }
     let port: u16 = text
         .parse()
         .map_err(|_| "The proxy port is not a number between 1 and 65535.".to_owned())?;
@@ -217,6 +253,15 @@ pub fn percent_decode(text: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `text` could be a URL scheme (`[A-Za-z][A-Za-z0-9+.-]*`).
+fn is_scheme_token(text: &str) -> bool {
+    let mut chars = text.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -310,6 +355,47 @@ mod tests {
     #[test]
     fn decodes_malformed_escapes_literally() {
         assert_eq!(percent_decode("a%40b%zz%2"), "a@b%zz%2");
+        assert_eq!(percent_decode("pass%41"), "passA");
         assert_eq!(percent_encode("a b@c:d"), "a%20b%40c%3Ad");
+    }
+
+    #[test]
+    fn rejects_sign_prefixed_ports() {
+        assert!(ProxySpec::parse("http://host:+8080").is_err());
+        assert!(ProxySpec::parse("http://host:8080n").is_err());
+        assert!(ProxySpec::parse("http://host:").is_err());
+    }
+
+    #[test]
+    fn rejects_percent_encoded_control_characters_in_credentials() {
+        let err = ProxySpec::parse("socks5://alice:%0d%0asecret@127.0.0.1:1080").unwrap_err();
+        assert!(err.contains("control characters"), "{err}");
+        let err = ProxySpec::parse("socks5://al%00ice:pw@127.0.0.1:1080").unwrap_err();
+        assert!(err.contains("control characters"), "{err}");
+        // A space is legal in a password; a control character is not.
+        assert_eq!(
+            ProxySpec::parse("socks5://alice:p%20ss@127.0.0.1:1080")
+                .unwrap()
+                .password
+                .as_deref(),
+            Some("p ss")
+        );
+    }
+
+    #[test]
+    fn debug_and_error_text_do_not_leak_the_password() {
+        let spec = ProxySpec::parse("socks5://alice:s3cret@127.0.0.1:1080").unwrap();
+        let debug = format!("{spec:?}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
+        assert!(spec.url().contains("s3cret"));
+
+        // Without a scheme, the text before `://` was a credential, not a scheme to name back.
+        let err = ProxySpec::parse("alice:http://s3cret@127.0.0.1:1080").unwrap_err();
+        assert!(!err.contains("s3cret"), "{err}");
+        assert!(err.contains("should start with"), "{err}");
+        // A real scheme that is not supported is still named, so the message stays useful.
+        let err = ProxySpec::parse("ftp://host:21").unwrap_err();
+        assert!(err.contains("ftp"), "{err}");
     }
 }
