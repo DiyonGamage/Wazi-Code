@@ -1,0 +1,45 @@
+diff --git a/src/packages/cli/script/build.ts b/src/packages/cli/script/build.ts
+--- a/src/packages/cli/script/build.ts
++++ b/src/packages/cli/script/build.ts
+@@ -126,6 +126,22 @@
+     }))
+   },
+ }
++// Bun inlines `__filename` in bundled CommonJS modules as the source path from the build machine.
++// @effect/platform-node/dist/internal/http.js passes it to createRequire(), so a binary built on
++// another OS or path fails at startup with "The argument 'filename' must be a file URL object, file
++// URL string, or absolute path string". Pass the runtime module URL instead: inside a compiled Bun
++// executable it is a valid file:// URL in the embedded filesystem (/$bunfs/root/...).
++const effectPlatformNodeRequirePlugin: BunPlugin = {
++  name: "effect-platform-node-create-require",
++  setup(build) {
++    build.onLoad({ filter: /platform-node[/\\]dist[/\\]internal[/\\]http\.js$/ }, async (args) => {
++      const source = await Bun.file(args.path).text()
++      const needle = 'typeof __filename === "string" ? __filename : import.meta.url'
++      if (!source.includes(needle)) throw new Error(`createRequire patch target not found in ${args.path}`)
++      return { contents: source.replace(needle, "import.meta.url"), loader: "js" }
++    })
++  },
++}
+ 
+ for (const item of targets) {
+   const opencodePty = await resolveOpencodePty({
+@@ -195,6 +211,7 @@
+       opencodePtyPlugin,
+       pluginRuntimePlugin,
+       wsReexportPlugin,
++      effectPlatformNodeRequirePlugin,
+       simulationGraphPlugin,
+       modelsSnapshot,
+     ],
+@@ -261,6 +278,10 @@
+ }
+ 
+ async function compileExecutable(item: (typeof allTargets)[number]) {
++  // Local/offline builds can point at a checksum-verified Bun runtime for the target instead of
++  // letting Bun download one itself (e.g. bun-linux-x64-baseline for the baseline compile target).
++  const local = process.env.BUN_COMPILE_EXECUTABLE
++  if (local) return path.resolve(local)
+   const release = process.env.BUN_COMPILE_RELEASE
+   if (!release) return
+ 
