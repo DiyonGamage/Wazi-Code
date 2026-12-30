@@ -45,6 +45,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+/// The app gets its own console window, as `cmd /c start` used to give it.
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 const ATTR_NORMAL: u16 = 7;
 const ATTR_DARK_GRAY: u16 = 8;
@@ -1230,7 +1233,7 @@ fn relaunch(cfg: &Config, proxy_port: Option<u16>) -> Result<(), String> {
         Err(first) => {
             #[cfg(windows)]
             {
-                relaunch_cmd(cfg, proxy_port).map_err(|second| format!("{first}; {second}"))
+                relaunch_new_console(cfg, proxy_port).map_err(|second| format!("{first}; {second}"))
             }
             #[cfg(not(windows))]
             {
@@ -1262,19 +1265,20 @@ fn relaunch_direct(cfg: &Config, proxy_port: Option<u16>) -> Result<(), String> 
 }
 
 #[cfg(windows)]
-fn relaunch_cmd(cfg: &Config, proxy_port: Option<u16>) -> Result<(), String> {
-    let mut cmd = Command::new("cmd.exe");
-    cmd.arg("/c")
-        .arg("start")
-        .arg("")
-        .arg(&cfg.restart_exe)
-        .args(&cfg.restart_args)
+fn relaunch_new_console(cfg: &Config, proxy_port: Option<u16>) -> Result<(), String> {
+    // The fallback also gives the app its own console, but spawns it directly: routing the saved
+    // arguments through `cmd.exe /c start` let `&`, `|`, `>` or `<` inside a single argument run as
+    // extra commands, because cmd re-parses its command line after Rust has already quoted the
+    // argument. The arguments here are the app's own, and a deep link (`wazi://…?a=b&…`) can carry
+    // exactly those characters, so a link opened from a browser became a command on relaunch.
+    let mut cmd = Command::new(&cfg.restart_exe);
+    cmd.args(&cfg.restart_args)
         .current_dir(&cfg.restart_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     apply_relaunch_proxy_env(&mut cmd, proxy_port);
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NEW_CONSOLE);
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("fallback launcher failed: {e}"))
