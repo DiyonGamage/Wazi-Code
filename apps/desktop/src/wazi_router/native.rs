@@ -677,6 +677,34 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     } else {
                         auto_event = Some(auto::Event::Rotated { now_ms: now, end: auto::RotationEnd::Failed });
                     }
+                } else if outcome.restart_engine {
+                    // Non-auto routing change (Turn on/off, Repair, Connect, manual rotate): restart the
+                    // engine so it picks up the current proxy/gateway env. The engine's proxy env is baked
+                    // at spawn, so a recreated local gateway (new ephemeral port) leaves it ECONNREFUSED.
+                    if was_rotate {
+                        // Manual rotate deferred identity purge to restart hook.
+                        let hook = Some(Box::new(|| -> Result<(), String> {
+                            let _ = super::worker::purge_free_identity();
+                            Ok(())
+                        }) as crate::servers::sidecar::RestartHook);
+                        if crate::servers::sidecar::restart_service_with(hook).is_none() {
+                            let _ = super::worker::purge_free_identity();
+                        }
+                    } else {
+                        let _ = crate::servers::sidecar::restart_service();
+                    }
+                    if was_rotate && outcome.ok {
+                        if let Some(id) = match &*s.route { crate::Route::Session { id, .. } => Some(id.clone()), _ => None } {
+                            crate::free_limit::clear(s);
+                            crate::usage_reset::arm_continue(s, &id, 1500);
+                        }
+                    }
+                } else if was_rotate && outcome.ok {
+                    // Manual rotate with live swap (no restart needed).
+                    if let Some(id) = match &*s.route { crate::Route::Session { id, .. } => Some(id.clone()), _ => None } {
+                        crate::free_limit::clear(s);
+                        crate::usage_reset::arm_continue(s, &id, 1500);
+                    }
                 }
                 if drive_auto(s, auto_event) {
                     changed = true;
@@ -743,12 +771,72 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     state.watch_rx = None;
                     state.last_watch_ms = now;
                 }
-                if alive {
+                // The local egress gateway is process-local and ephemeral. After a desktop restart the
+                // engine can still be running (adopted) with a stale HTTP_PROXY pointing at the old
+                // gateway port, which produces ECONNREFUSED. Fix a missing gateway before upstream
+                // health handling so the engine always has a valid local proxy target.
+                let (needs_gateway, backend, prefs, busy) = {
+                    let state = s.kernel.slots.get(&STATE);
+                    let needs = state.prefs.enabled && !matches!(state.prefs.backend, Backend::WireGuard);
+                    (needs, state.prefs.backend, state.prefs.clone(), matches!(state.phase, Phase::Busy { .. }))
+                };
+                let gateway_missing = needs_gateway && super::gateway_status().is_none();
+                let can_fix_gateway = gateway_missing
+                    && !busy
+                    && crate::servers::sidecar::current().is_some()
+                    && now.saturating_sub(s.kernel.slots.get(&STATE).last_auto_repair_ms) >= 300_000;
+                if can_fix_gateway {
+                    let spec = match backend {
+                        Backend::Warp => Some(super::warp_upstream(prefs.port)),
+                        Backend::Tor => Some(super::tor_upstream(prefs.tor_port)),
+                        Backend::Proxy => prefs.active_proxy().ok().and_then(|a| super::ProxySpec::parse(&a).ok()),
+                        Backend::WireGuard => None,
+                    };
+                    if let Some(spec) = spec {
+                        match super::ensure_gateway(spec) {
+                            Ok(port) => {
+                                // The engine's proxy env is baked at spawn, so force a real restart
+                                // to pick up the new local gateway port.
+                                let restarted = crate::servers::sidecar::restart_service();
+                                let state = s.kernel.slots.get_mut(&STATE);
+                                state.last_auto_repair_ms = now;
+                                if restarted {
+                                    push_line(state, format!("Egress gateway was missing; recreated on 127.0.0.1:{port} and restarted the engine."));
+                                    set_notice(
+                                        state,
+                                        NoticeKind::Working,
+                                        "Restoring egress gateway",
+                                        "The local egress gateway was recreated and the engine is restarting to use it.",
+                                    );
+                                } else {
+                                    push_line(state, format!("Egress gateway was missing; recreated on 127.0.0.1:{port} but the engine restart could not be scheduled."));
+                                    set_notice(
+                                        state,
+                                        NoticeKind::Error,
+                                        "Egress gateway restored, restart needed",
+                                        "The local egress gateway was recreated, but the engine could not be restarted automatically. Restart Wazi to reconnect the engine to it.",
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                let state = s.kernel.slots.get_mut(&STATE);
+                                state.last_auto_repair_ms = now;
+                                push_line(state, format!("Egress gateway missing and could not be recreated: {err}"));
+                                set_notice(
+                                    state,
+                                    NoticeKind::Error,
+                                    "Egress gateway is missing",
+                                    format!("The local egress gateway is missing and could not be recreated: {err}"),
+                                );
+                            }
+                        }
+                    }
+                } else if alive && !gateway_missing {
                     // If we were showing a dead-route warning, replace it with a healthy status.
                     let state = s.kernel.slots.get_mut(&STATE);
                     if state.notice.as_ref().is_some_and(|n| {
                         n.kind == NoticeKind::Error
-                            && n.title == "Egress route is not healthy"
+                            && (n.title == "Egress route is not healthy" || n.title == "Egress gateway is missing")
                     }) {
                         set_notice(
                             state,
@@ -760,19 +848,19 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                             n.hide_at_ms = Some(now.saturating_add(8_000));
                         }
                     }
-                } else {
-                    let (backend, auto, busy) = {
+                } else if !alive && !gateway_missing {
+                    let (auto, last_err_manual) = {
                         let state = s.kernel.slots.get(&STATE);
-                        (state.prefs.backend, state.prefs.auto, matches!(state.phase, Phase::Busy { .. }))
+                        let last_err_manual = state.notice.as_ref().is_some_and(|n| {
+                            let t = format!("{} {}", n.title, n.detail).to_ascii_lowercase();
+                            t.contains("manual restart")
+                                || t.contains("administrator permission")
+                                || t.contains("access is denied")
+                                || t.contains("operation was canceled by the user")
+                                || t.contains("cancelled by the user")
+                        });
+                        (state.prefs.auto, last_err_manual)
                     };
-                    let last_err_manual = s.kernel.slots.get(&STATE).notice.as_ref().is_some_and(|n| {
-                        let t = format!("{} {}", n.title, n.detail).to_ascii_lowercase();
-                        t.contains("manual restart")
-                            || t.contains("administrator permission")
-                            || t.contains("access is denied")
-                            || t.contains("operation was canceled by the user")
-                            || t.contains("cancelled by the user")
-                    });
                     let should_auto_repair = auto
                         && matches!(backend, Backend::Warp)
                         && !busy
