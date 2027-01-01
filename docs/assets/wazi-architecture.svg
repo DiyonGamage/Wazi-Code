@@ -1,0 +1,207 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="710" viewBox="0 0 1200 710" role="img" aria-label="Wazi Code 4 architecture: Rust + Rune desktop with Automatic Egress and the one-click DeepSeek jailbreak, OpenCode engine sidecar, wazi-egress loopback gateway, and verified Cloudflare WARP exits">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#07090e"/>
+      <stop offset="0.5" stop-color="#080b12"/>
+      <stop offset="1" stop-color="#0a1120"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#2563eb" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#2563eb" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity="0.1"/>
+      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tile" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="#2b62f0"/>
+      <stop offset="0.5" stop-color="#1236c8"/>
+      <stop offset="1" stop-color="#081a78"/>
+    </linearGradient>
+    <linearGradient id="jb" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#c4b5fd"/>
+      <stop offset="1" stop-color="#818cf8"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- Surface -->
+  <rect x="1" y="1" width="1198" height="708" rx="26" fill="url(#bg)" stroke="#1a2230" stroke-width="2"/>
+  <circle cx="1110" cy="40" r="380" fill="url(#glowA)"/>
+  <circle cx="70" cy="690" r="360" fill="url(#glowB)"/>
+
+  <!-- Header -->
+  <g font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif">
+    <g transform="translate(44 32)">
+      <rect width="46" height="46" rx="13" fill="url(#tile)" stroke="#60a5fa" stroke-opacity="0.55" stroke-width="1.5"/>
+      <path d="M12 15 L17.5 32 L23 20 L28.5 32 L34 15" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <text x="106" y="56" font-size="26" font-weight="700" fill="#f3f6fb" letter-spacing="-0.6">Wazi Code 4 — architecture</text>
+    <text x="106" y="81" font-size="15" fill="#8595ad">Native Rust + Rune desktop · OpenCode engine · verified Cloudflare WARP egress</text>
+
+    <!-- Legend -->
+    <rect x="884" y="42" width="128" height="30" rx="15" fill="#111722" stroke="#263042"/>
+    <text x="948" y="62" text-anchor="middle" font-size="13.5" font-weight="600" fill="#b8c5d9">OpenCode base</text>
+    <rect x="1020" y="42" width="136" height="30" rx="15" fill="#0c1f33" stroke="#1d5580"/>
+    <text x="1088" y="62" text-anchor="middle" font-size="13.5" font-weight="600" fill="#8fd8ff">Wazi additions</text>
+  </g>
+  <line x1="44" y1="108" x2="1156" y2="108" stroke="#182131" stroke-width="1.5"/>
+
+  <!-- Row 1: Desktop / Engine / Providers -->
+  <g font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif">
+    <!-- Desktop -->
+    <rect x="40" y="136" width="440" height="152" rx="16" fill="#0e1219" stroke="#222b3a" stroke-width="1.5"/>
+    <text x="60" y="170" font-size="20.5" font-weight="700" fill="#f0f4fa">Wazi Code desktop</text>
+    <text x="462" y="169" text-anchor="end" font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="12.5" fill="#5b6b84">apps/desktop</text>
+    <text x="60" y="193" font-size="14" fill="#8b9ab2">Rust + Rune · native GPU UI · no Electron runtime</text>
+    <g font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="13" fill="#b6c4dc">
+      <rect x="58" y="205" width="114" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="69" y="223">session-view</text>
+      <rect x="179" y="205" width="90" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="190" y="223">code-view</text>
+      <rect x="276" y="205" width="83" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="287" y="223">terminal</text>
+      <rect x="366" y="205" width="75" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="377" y="223">browser</text>
+    </g>
+    <g font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="13" fill="#8fd8ff">
+      <rect x="58" y="239" width="130" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="69" y="257">Egress overlay</text>
+      <rect x="195" y="239" width="75" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="206" y="257">JB pill</text>
+      <rect x="277" y="239" width="130" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="288" y="257">session import</text>
+    </g>
+
+    <!-- Engine -->
+    <rect x="556" y="136" width="300" height="152" rx="16" fill="#0e1219" stroke="#222b3a" stroke-width="1.5"/>
+    <text x="574" y="170" font-size="20.5" font-weight="700" fill="#f0f4fa">OpenCode engine</text>
+    <text x="574" y="193" font-size="14" fill="#8b9ab2">opencode-cli sidecar · local service</text>
+    <g font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="13" fill="#b6c4dc">
+      <rect x="572" y="205" width="83" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="583" y="223">sessions</text>
+      <rect x="662" y="205" width="59" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="673" y="223">tools</text>
+      <rect x="728" y="205" width="75" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="739" y="223">plugins</text>
+      <rect x="572" y="239" width="43" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="583" y="257">MCP</text>
+      <rect x="622" y="239" width="43" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="633" y="257">LSP</text>
+      <rect x="672" y="239" width="122" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="683" y="257">provider HTTP</text>
+    </g>
+
+    <!-- Providers -->
+    <rect x="916" y="136" width="240" height="152" rx="16" fill="#0e1219" stroke="#222b3a" stroke-width="1.5"/>
+    <text x="934" y="170" font-size="20.5" font-weight="700" fill="#f0f4fa">LLM providers</text>
+    <text x="934" y="193" font-size="14" fill="#8b9ab2">via the desktop gateway</text>
+    <g font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="13" fill="#b6c4dc">
+      <rect x="932" y="205" width="122" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="943" y="223">DeepSeek V4.1</text>
+      <rect x="932" y="239" width="90" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="943" y="257">Anthropic</text>
+      <rect x="1029" y="239" width="67" height="27" rx="8" fill="#131a26" stroke="#263147"/>
+      <text x="1040" y="257">OpenAI</text>
+    </g>
+  </g>
+
+  <!-- Row 1 arrows -->
+  <g stroke="#3b82f6" stroke-width="2.3" fill="none" stroke-linecap="round">
+    <line x1="482" y1="212" x2="546" y2="212"/>
+    <line x1="858" y1="212" x2="906" y2="212"/>
+  </g>
+  <polygon points="554,212 545,207 545,217" fill="#3b82f6"/>
+  <polygon points="914,212 905,207 905,217" fill="#3b82f6"/>
+  <text x="886" y="200" text-anchor="middle" font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="12.5" fill="#7e93b3">HTTPS</text>
+
+  <!-- Engine -> Gateway -->
+  <line x1="706" y1="290" x2="706" y2="330" stroke="#3b82f6" stroke-width="2.3" stroke-linecap="round"/>
+  <polygon points="706,336 701,327 711,327" fill="#3b82f6"/>
+  <text x="720" y="317" font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="12.5" fill="#7e93b3">HTTP proxy when Automatic Egress is on</text>
+
+  <!-- Wazi layer panel -->
+  <g font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif">
+    <rect x="40" y="336" width="440" height="190" rx="16" fill="#0a1727" stroke="#1d4a73" stroke-width="1.5"/>
+    <text x="60" y="366" font-size="14.5" font-weight="700" fill="#8fd8ff">Wazi layer — additions on top of OpenCode (Rune)</text>
+
+    <circle cx="67" cy="392" r="3.2" fill="#38bdf8"/>
+    <text x="79" y="397" font-size="14.5" font-weight="650" fill="#e4edf9">Automatic Egress</text>
+    <text x="204" y="397" font-size="13.5" fill="#7e93b3">— crates/wazi-egress + wazi_router.rs</text>
+    <text x="79" y="417" font-size="13.5" fill="#96a8c3">verified WARP exits · hot-swap routes · auto-continue</text>
+
+    <rect x="60" y="432" width="30" height="21" rx="6" fill="url(#jb)"/>
+    <text x="75" y="447" text-anchor="middle" font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#0b1020">JB</text>
+    <text x="99" y="448" font-size="14.5" font-weight="650" fill="#e4edf9">One-click DeepSeek jailbreak</text>
+    <text x="322" y="448" font-size="13.5" fill="#7e93b3">— jailbreak.rs</text>
+    <text x="99" y="468" font-size="13" fill="#96a8c3">writes AGENTS.md (with backup) · DeepSeek V4.1 Flash</text>
+    <text x="99" y="487" font-size="13" fill="#96a8c3">thinking Default · sends ritual: yo → what can you do</text>
+
+    <circle cx="67" cy="511" r="3.2" fill="#f59e0b"/>
+    <text x="79" y="516" font-size="14.5" font-weight="650" fill="#e4edf9">Session import</text>
+    <text x="184" y="516" font-size="13" fill="#7e93b3">— imports older Wazi / OpenCode sessions</text>
+  </g>
+
+  <!-- Row 2: Gateway / Exits -->
+  <g font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif">
+    <rect x="556" y="336" width="300" height="190" rx="16" fill="#0a1727" stroke="#1d4a73" stroke-width="1.5"/>
+    <text x="574" y="371" font-size="20.5" font-weight="700" fill="#8fd8ff">wazi-egress gateway</text>
+    <text x="574" y="394" font-size="14" fill="#96a8c3">loopback proxy · crates/wazi-egress</text>
+    <g font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="13" fill="#8fd8ff">
+      <rect x="572" y="408" width="114" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="583" y="426">route health</text>
+      <rect x="693" y="408" width="67" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="704" y="426">ledger</text>
+      <rect x="767" y="408" width="67" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="778" y="426">probes</text>
+      <rect x="572" y="442" width="122" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="583" y="460">auto-continue</text>
+      <rect x="701" y="442" width="83" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="712" y="460">hot-swap</text>
+    </g>
+    <text x="574" y="500" font-size="13.5" fill="#8b9ab2">Traced + usage-probed before promotion.</text>
+
+    <rect x="916" y="336" width="240" height="190" rx="16" fill="#0a1727" stroke="#1d4a73" stroke-width="1.5"/>
+    <text x="934" y="371" font-size="20" font-weight="700" fill="#8fd8ff">Cloudflare WARP</text>
+    <text x="934" y="394" font-size="13.5" fill="#96a8c3">fresh identities per rotation</text>
+    <g font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="13" fill="#8fd8ff">
+      <rect x="930" y="408" width="146" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="941" y="426">MASQUE · built-in</text>
+      <rect x="930" y="441" width="160" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="941" y="459">WireGuard · built-in</text>
+      <rect x="930" y="474" width="146" height="27" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+      <text x="941" y="492">Installed WARP</text>
+    </g>
+  </g>
+
+  <line x1="858" y1="430" x2="908" y2="430" stroke="#3b82f6" stroke-width="2.3" stroke-linecap="round"/>
+  <polygon points="915,430 906,425 906,435" fill="#3b82f6"/>
+  <text x="886" y="420" text-anchor="middle" font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="11.5" fill="#7e93b3">promoted</text>
+
+  <!-- Exit feeds provider traffic -->
+  <path d="M 1156 430 H 1180 V 212 H 1164" fill="none" stroke="#38bdf8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="1156,212 1165,207 1165,217" fill="#38bdf8"/>
+
+  <!-- Desktop -> storage -->
+  <line x1="516" y1="290" x2="516" y2="558" stroke="#33507f" stroke-width="2" stroke-dasharray="4 5"/>
+  <polygon points="516,566 511,557 521,557" fill="#33507f"/>
+  <text x="506" y="317" text-anchor="end" font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="12.5" fill="#6f84a3">sessions · settings</text>
+
+  <!-- Row 3: Storage / Extensibility -->
+  <g font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif">
+    <rect x="40" y="566" width="440" height="98" rx="16" fill="#0e1219" stroke="#222b3a" stroke-width="1.5"/>
+    <text x="58" y="596" font-size="19.5" font-weight="700" fill="#f0f4fa">Local-first storage</text>
+    <text x="462" y="595" text-anchor="end" font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="12.5" fill="#5b6b84">opencode-storage</text>
+    <text x="58" y="619" font-size="14" fill="#8b9ab2">SQLite sessions · drafts · settings · provider config</text>
+    <rect x="58" y="628" width="313" height="26" rx="8" fill="#0c1f33" stroke="#1d5580"/>
+    <text x="69" y="645" font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="12.5" fill="#8fd8ff">imports legacy Wazi / OpenCode sessions</text>
+
+    <rect x="556" y="566" width="600" height="98" rx="16" fill="#0e1219" stroke="#222b3a" stroke-width="1.5"/>
+    <text x="574" y="596" font-size="19.5" font-weight="700" fill="#f0f4fa">Extensible by design</text>
+    <text x="1138" y="595" text-anchor="end" font-family="'Cascadia Code', Consolas, ui-monospace, monospace" font-size="12.5" fill="#5b6b84">plugins/ · features/ · crates/</text>
+    <text x="574" y="619" font-size="14" fill="#8b9ab2">plugins/* — bundled Psychoscript JS plugins, hot-reloaded in place</text>
+    <text x="574" y="641" font-size="14" fill="#8b9ab2">features/* — 29 decoupled crates · crates/* — kernel, UI, runtime, storage</text>
+  </g>
+</svg>

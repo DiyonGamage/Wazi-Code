@@ -1,23 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Wazi Code">
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1a2438"/>
-      <stop offset="1" stop-color="#080c13"/>
-    </linearGradient>
-    <linearGradient id="w" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#a78bfa"/>
-      <stop offset="0.55" stop-color="#60a5fa"/>
-      <stop offset="1" stop-color="#22d3ee"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="#2b62f0"/>
+      <stop offset="0.5" stop-color="#1236c8"/>
+      <stop offset="1" stop-color="#081a78"/>
     </linearGradient>
     <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#a78bfa" stop-opacity="0.85"/>
-      <stop offset="0.5" stop-color="#38bdf8" stop-opacity="0.6"/>
-      <stop offset="1" stop-color="#f472b6" stop-opacity="0.55"/>
+      <stop offset="0" stop-color="#7dd3fc" stop-opacity="0.9"/>
+      <stop offset="0.5" stop-color="#3b82f6" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#818cf8" stop-opacity="0.6"/>
     </linearGradient>
+    <linearGradient id="w" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.5" stop-color="#c9f3ff"/>
+      <stop offset="1" stop-color="#e9fbff"/>
+    </linearGradient>
+    <radialGradient id="shine" cx="0.3" cy="0.18" r="0.6">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.3"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect x="12" y="12" width="488" height="488" rx="112" fill="url(#tile)" stroke="url(#edge)" stroke-width="6"/>
-  <g transform="translate(12 12)" fill="none" stroke="url(#w)" stroke-width="23.5" stroke-linecap="round" stroke-linejoin="round">
-    <polyline points="105,161 182,356 256,212 330,356 407,161"/>
+  <rect x="8" y="8" width="496" height="496" rx="120" fill="url(#tile)" stroke="url(#edge)" stroke-width="8"/>
+  <rect x="8" y="8" width="496" height="496" rx="120" fill="url(#shine)"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M120 156 L170 356 L256 220 L342 356 L392 156" stroke="url(#w)" stroke-width="58"/>
+    <path d="M120 156 L170 356 L256 220 L342 356 L392 156" stroke="#7dd3fc" stroke-opacity="0.32" stroke-width="14" transform="translate(0 -11)"/>
   </g>
-  <circle cx="404" cy="340" r="19" fill="#f472b6"/>
+  <path d="M400 84 L410 109 L435 119 L410 129 L400 154 L390 129 L365 119 L390 109 Z" fill="#e0f7ff" opacity="0.95"/>
 </svg>
