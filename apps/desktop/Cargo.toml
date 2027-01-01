@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "opencode-desktop"
-version = "0.0.1"
+version = "4.0.0"
 description = "OpenCode (Rune), the native Rune desktop client for OpenCode"
 edition.workspace = true
 license.workspace = true
@@ -34,7 +34,7 @@ browser-faults = ["browser-pane/faults"]
 alloc-sites = ["procwatch/alloc-sites", "rune/alloc-sites"]
 # Per-frame stage timings for a live window, written to RUNE_FRAME_LOG (a diagnostic build).
 frame-profile = ["rune/frame-profile"]
-# The ⌥⇧⌘K tuning layer.
+# The âŒ¥â‡§âŒ˜K tuning layer.
 knobs = ["rune-knobs/panel"]
 # Opt-in zero-backend browser playground preview (`apps/web` `--features playground`).
 web-preview = ["knobs", "perf-monitor"]
@@ -133,7 +133,7 @@ win-install = { path = "../../crates/win-install" }
 # `mimalloc` stays the global allocator on Linux (and other non-Apple Unix targets); Windows uses
 # `std::alloc::System` backed by `SegmentHeap` (`apps/desktop/assets/windows/app.manifest`, #2685),
 # and macOS uses `std::alloc::System` backed by `libmalloc` / `xzone_malloc` so Rust shares one
-# 16 KiB-scavenging heap with AppKit/CoreText/Metal instead of pinning 64 KiB–4 MiB mimalloc slices.
+# 16 KiB-scavenging heap with AppKit/CoreText/Metal instead of pinning 64 KiBâ€“4 MiB mimalloc slices.
 [target.'cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
@@ -180,3 +180,4 @@ rune-psychoscript = { workspace = true, default-features = false, features = ["c
 
 [lints]
 workspace = true
+

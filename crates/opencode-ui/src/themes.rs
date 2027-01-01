@@ -169,7 +169,7 @@ static DESKTOP: OnceLock<Vec<Arc<Info>>> = OnceLock::new();
 fn desktop() -> &'static [Arc<Info>] {
     DESKTOP.get_or_init(|| {
         // Each element's own text, so one theme can be read alone later.
-        let mut rest = THEMES.trim_start().strip_prefix('[').unwrap_or_else(|| panic!("themes.json: not a list"));
+        let mut rest = THEMES.trim_start_matches('\u{feff}').trim_start().strip_prefix('[').unwrap_or_else(|| panic!("themes.json: not a list"));
         let mut list: Vec<(Head, &'static str)> = Vec::new();
         loop {
             rest = rest.trim_start().trim_start_matches(',').trim_start();

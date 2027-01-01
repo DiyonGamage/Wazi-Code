@@ -4,14 +4,14 @@ title Wazi Code - Installer
 cd /d "%~dp0"
 
 echo.
-echo  Wazi Code 0.9.0 - Windows x64 installer
-echo  =======================================
+echo  Wazi Code 4.0.0 (Rust) - Windows x64 installer
+echo  ================================================
 echo.
 echo  This installs Wazi Code for your Windows account only.
 echo  No administrator rights or development tools are needed.
 echo.
 
-for %%F in ("Wazi Code.exe" "opencode-cli.exe" "Wazi Connect.exe" "Install-Wazi.ps1") do (
+for %%F in ("Wazi Code.exe" "opencode-cli.exe" "opencode-cli.version" "Install-Wazi.ps1") do (
   if not exist "%%~F" (
     echo  Missing %%~F - please extract the whole ZIP first, then run Install.bat again.
     pause

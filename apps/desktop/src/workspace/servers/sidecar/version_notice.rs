@@ -86,7 +86,7 @@ pub(super) const ERR_NO_BUNDLED: &str = "No bundled OpenCode CLI is available to
 
 /// Typed restart failure mapped onto localized toast descriptions at render time.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum RestartError {
+pub(crate) enum RestartError {
     NoBundled,
     TimedOut,
     StartFailed,
@@ -563,7 +563,7 @@ fn sanitize_detail(raw: &str) -> String {
     }
 }
 
-fn restart_error_description(error: &RestartError) -> String {
+pub(crate) fn restart_error_description(error: &RestartError) -> String {
     match error {
         RestartError::NoBundled => t!("rune.sidecar.restartFailed.noBundled").to_owned(),
         RestartError::TimedOut => t!("rune.sidecar.restartFailed.timeout").to_owned(),

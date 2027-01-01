@@ -4,6 +4,8 @@
 //! before it is turned on.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod auto;
+#[cfg(not(target_arch = "wasm32"))]
 mod gateway_registry;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -27,13 +29,16 @@ pub(crate) use gateway_registry::{
     swap_gateway_upstream, tor_upstream, warp_upstream,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rotate::{CurrentAction, RotationResult, current_action, rotate_proxy_pool, rotate_tor};
+pub(crate) use rotate::{CurrentAction, Purge, RotationResult, current_action, rotate_proxy_pool, rotate_tor};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wazi_egress::ledger::Ledger;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wazi_egress::pool::{ProxyPool, new_session_token};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wazi_egress::proxy::ProxySpec;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_dialog(s: &mut crate::App, tx: &mut rune::Tx) { native::open(s, tx); }
 
 /// WARP "Trusted Networks" toggle bits Wazi switched off so WARP could stay connected; remembered
 /// in `egress.json` and restored when routing is turned off.
@@ -137,11 +142,60 @@ fn prefs_path() -> Option<PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn legacy_v3_egress_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) else { return out; };
+    for name in ["ai.wazicode.desktop", "ai.wazicode.desktop.dev"] {
+        let p = base.join(name).join("egress").join("egress.json");
+        if p.is_file() { out.push(p); }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_legacy_v3_prefs() -> Option<Prefs> {
+    for path in legacy_v3_egress_paths() {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
+        // v3 Electron schema: routing/autoRotate/active.transport/proxyUrl
+        let mut prefs = Prefs::default();
+        let mut mapped = false;
+        if let Some(v) = value.get("routing").and_then(Value::as_bool) { prefs.enabled = v; mapped = true; }
+        if let Some(v) = value.get("autoRotate").and_then(Value::as_bool) { prefs.auto = v; mapped = true; }
+        if let Some(v) = value.get("backend").and_then(Value::as_str).and_then(Backend::from_key) { prefs.backend = v; mapped = true; }
+        if let Some(v) = value.get("torPort").and_then(Value::as_u64) { if (1..=65535).contains(&v) { prefs.tor_port = v as u16; mapped = true; } }
+        if let Some(v) = value.get("wireguardConfig").and_then(Value::as_str) { prefs.wg_config = v.to_owned(); mapped = true; }
+        if let Some(active) = value.get("active").and_then(Value::as_object) {
+            if let Some(t) = active.get("transport").and_then(Value::as_str) {
+                prefs.backend = match t.to_ascii_lowercase().as_str() {
+                    "cloudflare warp" | "warp" => Backend::Warp,
+                    "wireguard" => Backend::WireGuard,
+                    "tor" => Backend::Tor,
+                    "proxy" => Backend::Proxy,
+                    _ => prefs.backend,
+                };
+                mapped = true;
+            }
+            if let Some(proxy) = active.get("proxyUrl").and_then(Value::as_str) {
+                // WARP uses local proxy url; keep as hint only when backend is proxy.
+                if prefs.backend == Backend::Proxy { prefs.proxy = proxy.to_owned(); prefs.proxy_active = proxy.to_owned(); }
+            }
+        }
+        if mapped { return Some(prefs); }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn load_prefs() -> Prefs {
     let mut prefs = Prefs::default();
-    let Some(path) = prefs_path() else { return prefs };
-    let Ok(text) = std::fs::read_to_string(path) else { return prefs };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else { return prefs };
+    let Some(path) = prefs_path() else { return load_legacy_v3_prefs().unwrap_or(prefs); };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return load_legacy_v3_prefs().unwrap_or(prefs);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return load_legacy_v3_prefs().unwrap_or(prefs);
+    };
     prefs.enabled = value["enabled"].as_bool().unwrap_or(false);
     prefs.auto = value["auto"].as_bool().unwrap_or(true);
     if let Some(port) = value["port"].as_u64()

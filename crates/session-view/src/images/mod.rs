@@ -559,6 +559,36 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
     if images.is_empty() {
         return None;
     }
+    let hide_key = format!("img-hidden:{key}");
+    let images_visible = crate::disclosure::is_open(s, &hide_key, true);
+    let count = images.len();
+    let label = if count == 1 { "1 image".to_owned() } else { format!("{count} images") };
+    let toggle_text = if images_visible { format!("Hide {label}") } else { format!("Show {label}") };
+    let toggle = row()
+        .key(format!("{key}-img-toggle"))
+        .role("button")
+        .label(toggle_text.clone())
+        .help(if images_visible { "Hide images" } else { "Show images" })
+        .cursor(rune::Cursor::Pointer)
+        .gap(6.0)
+        .center_y()
+        .px(8.0)
+        .h(26.0)
+        .radius(8.0)
+        .hover_group()
+        .hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE)
+        .on_press(crate::disclosure::set_instant::<S>(hide_key.clone(), true, hide_key.clone()))
+        .child(rune::icon(&OUTLINE_PHOTO, 13.0).color(p.icon_muted))
+        .child(text(toggle_text).font(SMALL).color(p.muted));
+    let toggle_row = if end {
+        row().key(format!("{key}-img-toggle-row")).w_full().justify_end().child(toggle)
+    } else {
+        row().key(format!("{key}-img-toggle-row")).w_full().child(toggle)
+    };
+    if !images_visible {
+        return Some(col().key(format!("{key}-hidden")).w_full().pb(4.0).child(toggle_row));
+    }
+
     let strip: Arc<[Attachment]> = images.iter().map(|&f| f.clone()).collect();
     let store = s.media_store();
     // Pictures (ready, loading, or failed) intentionally render in the bento block (differs on
@@ -637,6 +667,7 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
         });
     }
     let mut out = col().w_full().pb(8.0).gap(8.0);
+    out = out.child(toggle_row);
     if bh > 0.0 { out = out.child(if end { row().w_full().justify_end().child(block) } else { block }); }
     if !chips.is_empty() {
         let r = row().key(format!("{key}-chips")).w_full().gap(8.0).flex_wrap().children(chips);

@@ -14,6 +14,7 @@ use crate::images::{
 };
 use crate::media::turn::shown_tool_images;
 use crate::palette::Pal;
+const SMALL: rune::TextStyle = rune::TextStyle::new(12.0, 440.0).lh(16.0);
 
 const TILE_H: f32 = 88.0;
 
@@ -34,6 +35,33 @@ pub(crate) fn gallery_for_tool<S: TimelineHost>(
     if images.is_empty() {
         return None;
     }
+
+    let hide_key = format!("img-hidden:{key}");
+    let images_visible = crate::disclosure::is_open(s, &hide_key, true);
+    let count = images.len();
+    let label = if count == 1 { "1 image".to_owned() } else { format!("{count} images") };
+    let toggle_text = if images_visible { format!("Hide {label}") } else { format!("Show {label}") };
+    let toggle = row()
+        .key(format!("{key}-img-toggle"))
+        .role("button")
+        .label(toggle_text.clone())
+        .help(if images_visible { "Hide images" } else { "Show images" })
+        .cursor(rune::Cursor::Pointer)
+        .gap(6.0)
+        .center_y()
+        .px(8.0)
+        .h(26.0)
+        .radius(8.0)
+        .hover_group()
+        .hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE)
+        .on_press(crate::disclosure::set_instant::<S>(hide_key.clone(), true, hide_key.clone()))
+        .child(rune::icon(&crate::images::OUTLINE_PHOTO, 13.0).color(p.icon_muted))
+        .child(rune::text(toggle_text).font(SMALL).color(p.muted));
+    let toggle_row = row().key(format!("{key}-img-toggle-row")).w_full().child(toggle);
+    if !images_visible {
+        return Some(col().key(format!("{key}-hidden")).w_full().pb(4.0).child(toggle_row));
+    }
+
     let strip: Arc<[Attachment]> = images.iter().map(|&f| f.clone()).collect();
     let store = s.media_store();
     let mut items = row().key(key.to_owned()).w_full().gap(8.0).flex_wrap().items_end();
@@ -87,6 +115,7 @@ pub(crate) fn gallery_for_tool<S: TimelineHost>(
         }
     }
     let mut out = col().w_full().pb(8.0).gap(8.0);
+    out = out.child(toggle_row);
     if has_tiles {
         out = out.child(items);
     }

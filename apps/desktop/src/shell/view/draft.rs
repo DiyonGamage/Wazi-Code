@@ -60,6 +60,7 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
     // Only rebuild this region when the folder visibility or layout breakpoint changes.
     let show_folder = width > 560.0;
     let wrap = rune::region_with("draft-composer", (composer_stamp(s, p), show_folder, compact), || {
+        let bird = crate::wazi::perched_cat(p, *s.appearance_state.reduced_motion, crate::wazi::cat_color(s));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let egg = s.kernel.slots.untracked(&crate::egg::EGG).live.is_some();
@@ -71,7 +72,14 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
                 .w_full()
                 .mt(if compact { 22.0 } else { 38.0 })
                 .gap(4.0)
-                .child(composer)
+                .child(
+                    col()
+                        .key("draft-composer-hero")
+                        .w_full()
+                        .gap(0.0)
+                        .child(bird)
+                        .child(composer),
+                )
                 .child(tray)
                 .children(crate::egg::view::front(s));
             crate::egg::view::composer_wrap(s, wrap)
@@ -82,7 +90,14 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
             .w_full()
             .mt(if compact { 22.0 } else { 38.0 })
             .gap(4.0)
-            .child(composer(s, p).max_w(920.0).min_h(if compact { 104.0 } else { 132.0 }))
+            .child(
+                col()
+                    .key("draft-composer-hero")
+                    .w_full()
+                    .gap(0.0)
+                    .child(bird)
+                    .child(composer(s, p).max_w(920.0).min_h(if compact { 104.0 } else { 132.0 })),
+            )
             .child(super::draft_location::location(s, p, show_folder))
     });
     let after = crate::plugin_host::draft_composer_after_slots(s, p);

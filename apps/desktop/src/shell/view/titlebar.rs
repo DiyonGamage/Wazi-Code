@@ -101,7 +101,7 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
         let items = crate::plugin_host::titlebar_items(s, p);
         let trigger = narrow_tabs_trigger(s, p);
         let mut built = bar.trailing_padding(if items.is_some() { 8.0 } else { 8.0 + 6.0 }).tabs(trigger);
-        built = built.trailing(crate::wazi_router::titlebar_button(s, p, true));
+        built = built.trailing(titlebar_actions(s, p, true));
         if let Some(items) = items {
             built = built.trailing(items);
         }
@@ -169,8 +169,8 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
         Some(pins) => bar.leading(pins),
         None => bar,
     };
-    // Top tabs hide the sidebar, so the Egress router lives as a trailing titlebar control.
-    bar = bar.trailing(crate::wazi_router::titlebar_button(s, p, false));
+    // Top tabs hide the sidebar, so the v4 controls live in the trailing titlebar area.
+    bar = bar.trailing(titlebar_actions(s, p, false));
     if let Some(items) = crate::plugin_host::titlebar_items(s, p) {
         let items = match ui_direction() {
             rune::Direction::Rtl => items.ml(12.0),
@@ -181,6 +181,45 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
     Some(bar.tabs(strip).build(&crate::palette::kit(p)))
 }
 
+
+/// Right-side v4 titlebar controls (matches Electron): Reset usage + Egress + Community.
+fn titlebar_actions(s: &App, p: &Pal, compact: bool) -> El {
+    row()
+        .key(if compact { "titlebar-actions-compact" } else { "titlebar-actions" })
+        .center_y()
+        .gap(2.0)
+        .child(crate::usage_reset::titlebar_button(s, p))
+        .child(crate::wazi_router::titlebar_button(s, p, compact))
+        .child(community_button(p))
+}
+
+fn community_button(p: &Pal) -> El {
+    row()
+        .key("titlebar-community")
+        .role("button")
+        .label("Community")
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(6.0)
+        .hover(p.hover)
+        .press_color(p.icon)
+        .help("Join Wazi Code Discord")
+        .focus_inset(p)
+        .on_press(|_s: &mut App, tx: &mut Tx| {
+            crate::open_in::open_external(tx, "https://discord.gg/kyRDVKEPSV");
+        })
+        .child(
+            rune::el()
+                .key("discord-dot")
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(p.accent)
+                .a11y_hidden(),
+        )
+        .child(text("Community").font(rune::TextStyle::new(13.0, 500.0)).color(p.muted).truncate())
+}
 /// Points before the row's first control: `ps-3.5` on Windows, `ps-[sidebar-inset - 2]` beside
 /// side tabs (so the menu's glyph lines up with the sidebar's icons), past the traffic lights'
 /// 74pt and `pl-2.5` on macOS, and `px-2` elsewhere and in full screen. Linux's row under Rune's

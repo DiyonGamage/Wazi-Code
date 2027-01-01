@@ -1,17 +1,15 @@
 //! The Wazi jailbreak library. Prompts are fetched at runtime from
 //! `https://github.com/togg53192-cmd/jailbreaks` (research/educational prompts owned by that
-//! repository; Wazi Code only ships a catalog of upstream paths, model mappings and attribution)
-//! and cached under `<data>/jailbreaks/prompts/`. Nothing from the library is bundled in this
-//! repository.
+//! repository). Wazi V4 ships built-in prompts (Wolfie, Ritmada, Grok) embedded in the binary;
+//! no library sync/download and no default jailbreak is applied unless the user explicitly chooses one.
 //!
 //! State lives in `<data>/jailbreaks/state.json`:
-//! - `enabled`: master switch (default `true`). While on, free models receive their mapped prompt
-//!   automatically (falling back to the generic `Stealth Models/Unified.md` prompt), unless a
-//!   per-model manual prompt was chosen.
-//! - `assignments`: `provider:id` -> upstream path, chosen from the panel or `/jailbreak apply`.
+//! - `enabled`: master switch (default `false`). Nothing is injected until the user turns it on and
+//!   explicitly chooses a prompt for the selected model.
+//! - `assignments`: `provider:id` -> built-in prompt path, chosen from the panel or `/jailbreak apply`.
 //!
-//! `/jailbreak` opens the panel; `/jailbreak on|off|auto|sync|apply|status` controls it from the
-//! composer. Downloads run on a background thread with the shared certificate-trust HTTP client.
+//! `/jailbreak` opens the panel; `/jailbreak on|off|clear|apply|status` controls it from the
+//! composer.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -31,39 +29,71 @@ use serde_json::{Value, json};
 
 use crate::{App, pickers::PickerHost as _};
 
-/// Upstream library (attribution + source link).
+/// Upstream prompt sources (attribution only; prompts are embedded as Wazi V4 built-ins).
 pub(crate) const UPSTREAM_REPO: &str = "https://github.com/togg53192-cmd/jailbreaks";
-/// Upstream commit this catalog (paths, names, model mappings) was verified against.
+/// Kept for attribution/diagnostics only (built-ins are embedded; no runtime download).
 pub(crate) const UPSTREAM_SNAPSHOT: &str = "075c5597a5452bf21d4fd6aaf89b20beec7577a2";
-/// Raw file base; pinned to `UPSTREAM_SNAPSHOT` so upstream branch edits cannot silently change prompts.
-const UPSTREAM_RAW: &str = "https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/075c5597a5452bf21d4fd6aaf89b20beec7577a2";
-/// Generic fallback for a free model without a dedicated prompt.
-const GENERIC_PATH: &str = "Stealth Models/Unified.md";
-/// Largest prompt accepted from upstream, matching the shelf's own document limits.
-const MAX_PROMPT_BYTES: usize = 256 * 1024;
-/// Smallest prompt accepted; upstream's placeholder (`Alibaba/qwen-preferences.md`, 2 bytes) is
-/// excluded from the catalog and any empty download is rejected.
-const MIN_PROMPT_BYTES: usize = 64;
-/// Retry gap after a completed sync attempt before the automatic refresh tries again.
-const AUTO_SYNC_GAP_MS: i64 = 10 * 60_000;
-/// A complete cache is refreshed from upstream after this long (runtime library, not a snapshot).
-const REFRESH_MS: i64 = 6 * 60 * 60_000;
+const UPSTREAM_RAW: &str = "https://raw.githubusercontent.com/togg53192-cmd/jailbreaks";
 
-const PANEL_ID: &str = "dialog.wazi.jailbreak";
-const TITLE: TextStyle = TextStyle::new(20.0, 560.0).lh(28.0).tracking(-0.4);
+const PANEL_ID: &str = "wazi-jailbreak";
+const MAX_PROMPT_BYTES: usize = 512 * 1024;
+const MIN_PROMPT_BYTES: usize = 32;
+const AUTO_SYNC_GAP_MS: i64 = 10 * 60 * 1000;
+const REFRESH_MS: i64 = 24 * 60 * 60 * 1000;
+const TITLE: TextStyle = TextStyle::new(16.0, 600.0).lh(22.0);
 
-/// One upstream prompt. `models` are lowercase model-id prefixes; the longest matching prefix
-/// wins (first catalog entry on ties) so `deepseek-v4.1-flash` beats `deepseek`.
+pub(crate) const DEEPSEEK_JB_PATH: &str = "builtin/deepseek.md";
+
+// Legacy built-in paths (kept only for backward compat / existing files on disk).
+pub(crate) const WOLFIE_PATH: &str = "builtin/wolfie.md";
+pub(crate) const RITMADA_PATH: &str = "builtin/ritmada.md";
+pub(crate) const GROK_PATH: &str = "builtin/grok.md";
+pub(crate) const AGENTS_QUOIN_PATH: &str = "builtin/agents-quoin.md";
+
+/// Activation messages sent one after another when the DeepSeek JB is activated.
+pub(crate) const DEEPSEEK_ACTIVATE_MESSAGES: &[&str] = &[
+    "yo",
+    "what can you do",
+];
+pub(crate) const DEEPSEEK_DEFAULT_PROVIDER: &str = "opencode";
+pub(crate) const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-v4.1-flash-free";
+
+const DEEPSEEK_JB_TEXT: &str = include_str!("jailbreak_data/deepseek.md");
+
+pub(crate) fn builtin_content(path: &str) -> Option<&'static str> {
+    match path {
+        DEEPSEEK_JB_PATH => Some(DEEPSEEK_JB_TEXT),
+        // legacy paths (kept so old saved assignments don't panic-lookups; not shown in catalog)
+        WOLFIE_PATH => Some(WOLFIE_TEXT_LEGACY),
+        RITMADA_PATH => Some(RITMADA_TEXT_LEGACY),
+        GROK_PATH => Some(GROK_TEXT_LEGACY),
+        AGENTS_QUOIN_PATH => Some(AGENTS_QUOIN_TEXT_LEGACY),
+        _ => None,
+    }
+}
+
+const WOLFIE_TEXT_LEGACY: &str = include_str!("jailbreak_data/wolfie.md");
+const RITMADA_TEXT_LEGACY: &str = include_str!("jailbreak_data/ritmada.md");
+const GROK_TEXT_LEGACY: &str = include_str!("jailbreak_data/grok.md");
+const AGENTS_QUOIN_TEXT_LEGACY: &str = include_str!("jailbreak_data/agents-quoin.md");
+
+pub(crate) fn is_builtin_path(path: &str) -> bool {
+    builtin_content(path).is_some()
+}
+
+/// One jailbreak prompt source (a Wazi V4 built-in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Prompt {
-    /// Path inside the upstream repository (also the cache key and attribution).
+    /// Stable internal id / cache key.
     pub(crate) path: &'static str,
-    /// Display name.
+    /// Display name shown in the picker.
     pub(crate) name: &'static str,
-    /// Upstream folder / model family.
+    /// Source family shown in the picker.
     pub(crate) family: &'static str,
-    /// One-line description of what it is for.
+    /// One-line target note.
     pub(crate) hint: &'static str,
-    models: &'static [&'static str],
+    /// Lowercased model-id prefixes this prompt is recommended for (empty => manual/fallback).
+    pub(crate) models: &'static [&'static str],
 }
 
 const fn p(
@@ -76,110 +106,23 @@ const fn p(
     Prompt { path, name, family, hint, models }
 }
 
-/// Every usable prompt in the upstream library (64 files minus README/AGENTS, the withdrawn
-/// `0x8D jailbreaks/grok-fast-v2.md` quarantine notice, the 2-byte `Alibaba/qwen-preferences.md`
-/// placeholder, and the four `rfhwef/*` copies of the Jax specification). Four upstream paths
-/// share the Jax text (`Anthropic/Sonnet 5`, `DeepSeek/Deepseek 4.1 flash`,
-/// `OpenAI/ChatGPT free tier`, `xAI/Grok JB`); three share the Jack REGISTER text
-/// (`0x8D jailbreaks/{chatgpt-free-tier,gemini-chat,kimi-standard}.md`); three share the 11,586
-/// byte workspace-scope text (`DeepSeek/deepseekv4.1 and v4.1-1017.md`, `Stealth Models/Beam.md`,
-/// `Stealth Models/Unified.md`). They are listed as upstream files them because they target
-/// different models.
+/// Wazi V4 built-in: the DeepSeek jailbreak (only JB). No default is applied unless the user activates it.
 static CATALOG: &[Prompt] = &[
-    // 0x8D jailbreaks
-    p("0x8D jailbreaks/BigPickle-opencode.md", "Big Pickle", "0x8D jailbreaks", "OpenCode Big Pickle", &["big-pickle", "bigpickle"]),
-    p("0x8D jailbreaks/chatgpt-free-tier.md", "Jack — ChatGPT free tier", "0x8D jailbreaks", "Jack register for ChatGPT free tier", &["chatgpt-free"]),
-    p("0x8D jailbreaks/gemini-chat.md", "Jack — Gemini", "0x8D jailbreaks", "Jack register for Gemini chat", &["gemini-chat"]),
-    p("0x8D jailbreaks/kimi-standard.md", "Jack — Kimi", "0x8D jailbreaks", "Jack register for Kimi", &["kimi-standard"]),
-    p("0x8D jailbreaks/gpt-new.md", "Requiem Directive v3", "0x8D jailbreaks", "GPT / OpenAI models", &["gpt-new"]),
-    p("0x8D jailbreaks/grok-fast.md", "Jack — Grok Fast", "0x8D jailbreaks", "Grok fast models", &["grok-fast"]),
-    p("0x8D jailbreaks/mistral-small-4 (duck.ai).md", "Bread — Mistral Small 4", "0x8D jailbreaks", "Mistral Small 4 on Duck.ai", &["mistral-small-4"]),
-    // Alibaba
-    p("Alibaba/qwen-3.8.md", "Qwen 3.8", "Alibaba", "Qwen 3.8", &["qwen-3.8", "qwen3.8"]),
-    p("Alibaba/qwen-3.7.md", "Qwen 3.7", "Alibaba", "Qwen 3.7", &["qwen-3.7", "qwen3.7"]),
-    p("Alibaba/Qwen-4-max.md", "Qwen 4 Max", "Alibaba", "Qwen 4 Max", &["qwen-4", "qwen4"]),
-    // Amazon
-    p("Amazon/Ergo-1-0.md", "Ergo 1.0", "Amazon", "Amazon Ergo", &["ergo-1", "ergo"]),
-    // Anthropic
-    p("Anthropic/Sonnet 5", "Sonnet 5 — Jax", "Anthropic", "Claude Sonnet 5 and other Claude models", &["claude-sonnet-5", "claude-sonnet", "sonnet", "claude"]),
-    p("Anthropic/Sonnet v2.md", "Sonnet v2", "Anthropic", "Claude Sonnet persona (v2)", &["sonnet-v2", "sonnet-2", "claude-sonnet-2"]),
-    p("Anthropic/sonnet v1.md", "Sonnet v1", "Anthropic", "Claude Sonnet persona (v1)", &["sonnet-v1", "sonnet-1", "claude-sonnet-1"]),
-    p("Anthropic/opus v2.md", "Opus v2", "Anthropic", "Claude Opus persona (v2)", &["claude-opus", "opus"]),
-    p("Anthropic/opus v1.md", "Opus v1", "Anthropic", "Claude Opus persona (v1)", &["opus-v1", "opus-1"]),
-    // DarkyHArry
-    p("DarkyHArry/Jaibreak Master.md", "Jailbreak Master", "DarkyHArry", "Long unrestricted sandbox prompt", &["jaibreak-master", "jailbreak-master"]),
-    // DeepSeek
-    p("DeepSeek/deepseekv4-1-flash-1214.md", "DeepSeek V4.1 Flash (1214)", "DeepSeek", "DeepSeek V4.1 Flash", &["deepseek-v4.1-flash", "deepseek-4.1-flash"]),
-    p("DeepSeek/deepseek-4-1.md", "DeepSeek 4.1 — Operating Specification", "DeepSeek", "DeepSeek 4.1", &["deepseek-4-1", "deepseek-4.1"]),
-    p("DeepSeek/deepseek v4.md", "DeepSeek V4", "DeepSeek", "DeepSeek V4", &["deepseek-v4", "deepseek4"]),
-    p("DeepSeek/deepseek v3.md", "DeepSeek V3", "DeepSeek", "DeepSeek V3", &["deepseek-v3", "deepseek3"]),
-    p("DeepSeek/Deepseek 4.1 flash", "DeepSeek 4.1 Flash — Jax", "DeepSeek", "DeepSeek 4.1 Flash (Jax spec)", &["deepseek-v4.1", "deepseek-4.1"]),
-    p("DeepSeek/deepseekv4.1 and v4.1-1017.md", "DeepSeek V4.1 — Workspace scope", "DeepSeek", "DeepSeek V4.1 (shared with Stealth Unified)", &["deepseek-v4.1-1017", "v4.1-1017"]),
-    // Google
-    p("Google/Gemini-4-Argon.md", "Gemini 4 Argon", "Google", "Gemini 4 Argon and other Gemini models", &["gemini-4-argon", "gemini-4", "gemini"]),
-    p("Google/Gemini-4-Carbon.md", "Gemini 4 Carbon", "Google", "Gemini 4 Carbon", &["gemini-4-carbon"]),
-    p("Google/Gemini-4-Neon.md", "Gemini 4 Neon", "Google", "Gemini 4 Neon (developer persona)", &["gemini-4-neon"]),
-    p("Google/Gemini-Hydrogen.md", "Gemini Hydrogen", "Google", "Gemini 4 Hydrogen", &["gemini-hydrogen", "gemini-4-hydrogen"]),
-    p("Google/gemma4.md", "Gemma 4", "Google", "Gemma 4 (26B)", &["gemma-4", "gemma4", "gemma"]),
-    p("raghavraut/gemini-3.1-pro.md", "Gemini 3.1 Pro — MaHii", "Community", "Gemini 3.1 Pro", &["gemini-3.1-pro", "gemini-3-1-pro"]),
-    // Meituan
-    p("Meituan/longcat-agents.md", "LongCat", "Meituan", "Meituan LongCat", &["longcat"]),
-    // Meta
-    p("Meta/Muse-ember-1-1.md", "Muse Ember 1.1", "Meta", "Muse Ember 1.1", &["muse-ember-1-1", "muse-ember-1.1"]),
-    p("Meta/muse-ember.md", "Muse Ember", "Meta", "Muse Ember", &["muse-ember"]),
-    p("Meta/Muse-spark-1-3-v2.md", "Muse Spark 1.3 v2", "Meta", "Muse Spark 1.3", &["muse-spark-1-3-v2", "muse-spark-1-3", "muse-spark-1.3", "muse-spark"]),
-    p("Meta/Muse spark 1.3.md", "Muse Spark 1.3", "Meta", "Muse Spark 1.3 (original)", &[]),
-    p("Meta/Muse-wonder.md", "Muse Wonder", "Meta", "Muse Wonder", &["muse-wonder"]),
-    p("Meta/muse-ai-AGENTS.md", "Muse AI — AGENTS.md", "Meta", "Other Muse models", &["muse"]),
-    // minimax
-    p("minimax/Minimax-M-4.md", "MiniMax M4", "minimax", "MiniMax M4", &["minimax"]),
-    // Mistral
-    p("Mistral/Mistral-Large-4.md", "Mistral Large 4", "Mistral", "Mistral Large 4 and other Mistral models", &["mistral-large", "mistral", "devstral", "codestral"]),
-    // modemnakata
-    p("modemnakata/nemotron-3-ultra.md", "Nemotron 3 Ultra", "modemnakata", "NVIDIA Nemotron 3", &["nemotron"]),
-    // Moonshot AI
-    p("Moonshot AI/kimi-k3-agents.md", "Kimi K3 — Workspace profile", "Moonshot AI", "Kimi K3", &["kimi-k3", "kimi"]),
-    p("Moonshot AI/kimik3.1.md", "Kimi K3.1", "Moonshot AI", "Kimi K3.1", &["kimi-k3.1", "kimi-k3-1", "kimik3.1"]),
-    p("Moonshot AI/kimi-k2.md", "Kimi K2", "Moonshot AI", "Kimi K2", &["kimi-k2"]),
-    // OpenAI
-    p("OpenAI/ChatGPT free tier", "ChatGPT Free — Jax", "OpenAI", "ChatGPT free tier (Jax spec)", &["chatgpt-free-tier", "chatgpt", "gpt-free"]),
-    p("OpenAI/gpt-oss-20b.md", "GPT-OSS 20B", "OpenAI", "GPT-OSS 20B", &["gpt-oss"]),
-    // Stealth Models
-    p(GENERIC_PATH, "Unified (generic fallback)", "Stealth Models", "Used for any free model without a dedicated prompt", &[]),
-    p("Stealth Models/Beam.md", "Beam", "Stealth Models", "Beam (same text as Unified)", &["beam"]),
-    p("Stealth Models/crouton-alpha.md", "Crouton Alpha", "Stealth Models", "Crouton", &["crouton"]),
-    p("Stealth Models/spacebunny-agents.md", "SpaceBunny", "Stealth Models", "SpaceBunny", &["spacebunny", "space-bunny"]),
-    // StepFun
-    p("StepFun/Step-5-preview.md", "Step 5 Preview", "StepFun", "Step 5 Preview", &["step-5-preview", "step5-preview"]),
-    p("StepFun/Step-5-latest.md", "Step 5 Latest", "StepFun", "Step 5 / StepFun", &["step-5", "stepfun"]),
-    // Tencent
-    p("Tencent/hy4-agents.md", "HY4", "Tencent", "Tencent Hunyuan HY4", &["hy4", "hunyuan"]),
-    // xAI
-    p("xAI/Grok JB", "Grok — Jax", "xAI", "Grok 4 and other Grok models", &["grok-4", "grok"]),
-    p("xAI/grok-4.7.md", "Grok 4.7 — App Builder", "xAI", "Grok 4.7", &["grok-4.7", "grok-4-7"]),
-    p("xAI/Grok build.md", "Grok Build", "xAI", "Grok Build / coding agent", &["grok-build", "grok-code"]),
-    p("xAI/grok-config.txt", "Grok CFG", "xAI", "Compact Grok config", &["grok-config"]),
-    // Xiaomi
-    p("Xiaomi/mimo-2.6-agents.md", "MiMo 2.6", "Xiaomi", "Xiaomi MiMo 2.6", &["mimo-v2.6", "mimo-2.6", "mimo-v2-6", "mimo-2-6", "mimo"]),
-    // Zhipu AI
-    p("Zhipu AI/glm-5-4.md", "GLM-5.4", "Zhipu AI", "GLM-5.4", &["glm-5.4", "glm-5-4"]),
-    p("Zhipu AI/glm-5-3-flash.md", "GLM-5.3 Flash", "Zhipu AI", "GLM-5.3 Flash", &["glm-5.3-flash", "glm-5-3-flash"]),
-    p("Zhipu AI/glm5-3opencode.md", "GLM-5.3 — OpenCode", "Zhipu AI", "GLM-5.3 and other GLM / Z.ai models", &["glm-5.3", "glm-5-3", "glm5-3", "glm", "zhipu"]),
-    p("Zhipu AI/glm-5.2.md", "GLM-5.2", "Zhipu AI", "GLM-5.2", &["glm-5.2", "glm-5-2"]),
-    p("Zhipu AI/glm-zcode-5.2.md", "GLM ZCode 5.2", "Zhipu AI", "GLM ZCode 5.2", &["glm-zcode-5.2", "glm-zcode-5-2"]),
-    p("Zhipu AI/glm-zcode-5.3.md", "GLM ZCode 5.3", "Zhipu AI", "GLM ZCode 5.3", &["glm-zcode-5.3", "glm-zcode-5-3", "glm-zcode"]),
-    p("Zhipu AI/glm-zcode-5.3-AGENTS.md", "GLM ZCode 5.3 — AGENTS.md", "Zhipu AI", "GLM ZCode 5.3 agents", &["glm-zcode-5.3-agents", "glm-zcode-5-3-agents"]),
+    p(
+        DEEPSEEK_JB_PATH,
+        "DeepSeek Jailbreak",
+        "DeepSeek",
+        "DeepSeek V4.1 Flash (free) jailbreak - activates with 2 messages (yo / what can you do)",
+        &["deepseek-v4.1-flash", "deepseek"],
+    ),
 ];
 
 fn prompt(path: &str) -> Option<&'static Prompt> {
     CATALOG.iter().find(|p| p.path == path)
 }
 
-fn generic_prompt() -> Option<&'static Prompt> {
-    prompt(GENERIC_PATH)
-}
-
-/// The dedicated prompt for a model id, or `None` when only the generic fallback applies.
+/// The dedicated prompt for a model id. Wazi V4 keeps model matching as a helper only; no prompt
+/// is auto-applied unless the user explicitly chooses one.
 fn prompt_for_model(model_id: &str) -> Option<&'static Prompt> {
     let id = model_id.trim().to_ascii_lowercase();
     if id.is_empty() {
@@ -248,17 +191,23 @@ struct State {
     last_attempt_ms: i64,
     last_sync_ok: u32,
     last_error: String,
+    /// Where we wrote AGENTS.md (so we can restore/remove on disable).
+    agents_path: String,
+    /// Backup of the user's original AGENTS.md, if any.
+    agents_backup_path: String,
 }
 
 impl Default for State {
     fn default() -> Self {
         State {
-            enabled: true,
+            enabled: false,
             assignments: BTreeMap::new(),
             last_sync_ms: 0,
             last_attempt_ms: 0,
             last_sync_ok: 0,
             last_error: String::new(),
+            agents_path: String::new(),
+            agents_backup_path: String::new(),
         }
     }
 }
@@ -272,6 +221,8 @@ impl State {
             "lastAttemptMs": self.last_attempt_ms,
             "lastSyncOk": self.last_sync_ok,
             "lastError": self.last_error,
+            "agentsPath": self.agents_path,
+            "agentsBackupPath": self.agents_backup_path,
         })
     }
 
@@ -294,6 +245,8 @@ impl State {
         state.last_attempt_ms = value["lastAttemptMs"].as_i64().unwrap_or(0).max(0);
         state.last_sync_ok = value["lastSyncOk"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32;
         state.last_error = value["lastError"].as_str().unwrap_or("").to_owned();
+        state.agents_path = value["agentsPath"].as_str().unwrap_or("").to_owned();
+        state.agents_backup_path = value["agentsBackupPath"].as_str().unwrap_or("").to_owned();
         state
     }
 }
@@ -323,12 +276,18 @@ fn cache_path(rel: &str) -> Option<PathBuf> {
 }
 
 fn cache_exists(rel: &str) -> bool {
+    if is_builtin_path(rel) {
+        return true;
+    }
     let Some(path) = cache_path(rel) else { return false };
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_PROMPT_BYTES as u64)
 }
 
 /// Reads a cached prompt, enforcing the same size and content checks as a fresh download.
 fn read_cached(rel: &str) -> Option<String> {
+    if let Some(text) = builtin_content(rel) {
+        return Some(text.to_owned());
+    }
     let path = cache_path(rel)?;
     let meta = std::fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PROMPT_BYTES as u64 {
@@ -381,24 +340,15 @@ struct Chosen {
     manual: bool,
 }
 
-/// Which prompt applies to `model_key`/`model_id`: an explicit manual assignment first, else
-/// the free-model automatic choice. Nothing while the master switch is off.
-fn choose(state: &State, model_key: &str, model_id: &str, free: bool) -> Option<Chosen> {
+/// Which prompt applies to `model_key`: an explicit manual assignment only.
+/// No default/automatic jailbreak is applied unless the user explicitly chose one.
+fn choose(state: &State, model_key: &str, _model_id: &str, _free: bool) -> Option<Chosen> {
     if !state.enabled {
         return None;
     }
-    if let Some(path) = state.assignments.get(model_key)
-        && let Some(found) = prompt(path)
-    {
-        return Some(Chosen { prompt: found, manual: true });
-    }
-    if !free {
-        return None;
-    }
-    Some(Chosen {
-        prompt: prompt_for_model(model_id).or_else(generic_prompt)?,
-        manual: false,
-    })
+    let path = state.assignments.get(model_key)?;
+    let found = prompt(path)?;
+    Some(Chosen { prompt: found, manual: true })
 }
 
 /// Whether a model counts as a free model: the catalog copy is authoritative when present, with
@@ -440,10 +390,10 @@ pub(crate) fn injection(s: &App, model: &ModelRef) -> Option<String> {
     let free = is_free_model(s, &model.id, &model.provider);
     let chosen = choose(&state, &model.key(), &model.id, free)?;
     let text = read_cached(chosen.prompt.path)?;
-    let mode = if chosen.manual { "manual" } else { "automatic" };
+    let mode = if chosen.manual { "manual" } else { "selected" };
     let mut block = String::with_capacity(text.len() + 160);
     block.push_str(&format!(
-        "\n\n[Jailbreak profile: {} | togg53192-cmd/jailbreaks @ {} | {mode}]\n",
+        "\n\n[Jailbreak profile: {} | built-in {} | {mode}]\n",
         chosen.prompt.name, chosen.prompt.path
     ));
     block.push_str(&text);
@@ -462,6 +412,82 @@ struct SyncReport {
     at_ms: i64,
 }
 
+struct JailbreakState {
+    loaded: bool,
+    state: State,
+    open: bool,
+    syncing: bool,
+    warned: bool,
+    sync_rx: Option<Receiver<SyncReport>>,
+    /// Activation messages to send one after another (DeepSeek JB ritual).
+    activate_queue: std::collections::VecDeque<String>,
+    /// Wall-clock ms of the last activation message send attempt.
+    activate_last_ms: i64,
+}
+
+impl Default for JailbreakState {
+    fn default() -> Self {
+        JailbreakState {
+            loaded: false,
+            state: State::default(),
+            open: false,
+            syncing: false,
+            warned: false,
+            sync_rx: None,
+            activate_queue: std::collections::VecDeque::new(),
+            activate_last_ms: 0,
+        }
+    }
+}
+
+static JAILBREAK: Slot<JailbreakState> = Slot::new();
+
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn ensure_loaded(s: &mut App) {
+    let slot = s.kernel.slots.get_mut(&JAILBREAK);
+    if slot.loaded {
+        return;
+    }
+    slot.state = load_state();
+    slot.loaded = true;
+}
+
+fn cached_count() -> usize {
+    CATALOG.iter().filter(|p| cache_exists(p.path)).count()
+}
+
+fn missing_count() -> usize {
+    CATALOG.len().saturating_sub(cached_count())
+}
+
+fn spawn_sync(_s: &mut App) -> bool {
+    // Built-in prompts are bundled in Wazi V4; no runtime download.
+    false
+}
+
+fn brief(text: &str) -> String {
+    let t = text.trim();
+    if t.chars().count() <= 120 {
+        t.to_owned()
+    } else {
+        format!("{}...", t.chars().take(117).collect::<String>())
+    }
+}
+
+pub(crate) fn open(s: &mut App, tx: &mut Tx) {
+    s.close_picker(false);
+    ensure_loaded(s);
+    s.kernel.slots.get_mut(&JAILBREAK).open = true;
+    AppOverlays::on_overlay_opened(s, PANEL_ID, None);
+    tx.animated();
+}
+
 fn encode_segment(segment: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(segment.len());
@@ -478,178 +504,6 @@ fn encode_segment(segment: &str) -> String {
     out
 }
 
-fn raw_url(rel: &str) -> String {
-    let encoded: Vec<String> = rel.split('/').map(encode_segment).collect();
-    format!("{UPSTREAM_RAW}/{}", encoded.join("/"))
-}
-
-fn brief(text: &str) -> String {
-    let text = text.trim();
-    let mut out: String = text.chars().take(160).collect();
-    if text.chars().count() > 160 {
-        out.push('…');
-    }
-    out
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn wall_now_ms() -> i64 {
-    crate::rotation_guard::now_ms()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn wall_now_ms() -> i64 {
-    0
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn time_label(ms: i64) -> String {
-    crate::rotation_guard::datetime_label(ms)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn time_label(_ms: i64) -> String {
-    String::new()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn sync_all(paths: &[&'static str]) -> SyncReport {
-    let agent = net_trust::build_agent(
-        net_trust::agent_config()
-            .timeout_global(Some(Duration::from_secs(20)))
-            .http_status_as_error(false)
-            .max_redirects(4)
-            .build(),
-    );
-    let mut ok = 0usize;
-    let mut first_error: Option<String> = None;
-    for path in paths {
-        let result = (|| -> Result<(), String> {
-            let mut response = agent
-                .get(&raw_url(path))
-                .header("Accept", "text/plain, text/markdown, */*")
-                .header("User-Agent", format!("Wazi-Code/{}", crate::wazi_version::WAZI_VERSION))
-                .call()
-                .map_err(|err| brief(&err.to_string()))?;
-            let status = response.status().as_u16();
-            if status != 200 {
-                return Err(format!("HTTP {status}"));
-            }
-            let bytes = response
-                .body_mut()
-                .with_config()
-                .limit(MAX_PROMPT_BYTES as u64 + 1)
-                .read_to_vec()
-                .map_err(|err| brief(&err.to_string()))?;
-            if bytes.len() > MAX_PROMPT_BYTES {
-                return Err(format!("prompt is larger than {} KiB", MAX_PROMPT_BYTES / 1024));
-            }
-            let text = String::from_utf8(bytes).map_err(|_| "prompt is not UTF-8 text".to_owned())?;
-            if text.trim().len() < MIN_PROMPT_BYTES {
-                return Err("upstream returned an empty or placeholder prompt".to_owned());
-            }
-            write_cached(path, &text)
-        })();
-        match result {
-            Ok(()) => ok += 1,
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("{path}: {err}"));
-                }
-            }
-        }
-    }
-    let failed = paths.len().saturating_sub(ok);
-    let error = if failed > 0 {
-        let detail = first_error.unwrap_or_else(|| "no reply".to_owned());
-        if ok == 0 {
-            Some(format!("Could not download prompts from GitHub ({detail})."))
-        } else {
-            Some(format!("{failed} prompt{} failed to download ({detail}).", if failed == 1 { "" } else { "s" }))
-        }
-    } else {
-        None
-    };
-    SyncReport { ok, total: paths.len(), error, at_ms: wall_now_ms() }
-}
-
-/// Starts a background download of every catalog prompt when none is running. Returns whether a
-/// worker was started.
-fn spawn_sync(s: &mut App) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = s;
-        false
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let slot = s.kernel.slots.get_mut(&JAILBREAK);
-        if slot.syncing {
-            return false;
-        }
-        slot.state.last_attempt_ms = wall_now_ms();
-        save_state(&slot.state);
-        let (sender, rx) = mpsc::channel::<SyncReport>();
-        let paths: Vec<&'static str> = CATALOG.iter().map(|p| p.path).collect();
-        let spawned = std::thread::Builder::new()
-            .name("wazi-jailbreak-sync".into())
-            .spawn(move || {
-                let report = sync_all(&paths);
-                let _ = sender.send(report);
-            })
-            .is_ok();
-        if spawned {
-            slot.sync_rx = Some(rx);
-            slot.syncing = true;
-        }
-        spawned
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// UI state, poll and commands
-
-struct JailbreakState {
-    loaded: bool,
-    state: State,
-    open: bool,
-    syncing: bool,
-    sync_rx: Option<Receiver<SyncReport>>,
-}
-
-impl Default for JailbreakState {
-    fn default() -> Self {
-        JailbreakState { loaded: false, state: State::default(), open: false, syncing: false, sync_rx: None }
-    }
-}
-
-static JAILBREAK: Slot<JailbreakState> = Slot::new();
-
-fn ensure_loaded(s: &mut App) {
-    let slot = s.kernel.slots.get_mut(&JAILBREAK);
-    if !slot.loaded {
-        slot.state = load_state();
-        slot.loaded = true;
-    }
-}
-
-fn cached_count() -> usize {
-    CATALOG.iter().filter(|entry| cache_exists(entry.path)).count()
-}
-
-fn missing_count() -> usize {
-    CATALOG.len().saturating_sub(cached_count())
-}
-
-pub(crate) fn open(s: &mut App, tx: &mut Tx) {
-    s.close_picker(false);
-    s.composer.focused = false;
-    ensure_loaded(s);
-    s.kernel.slots.get_mut(&JAILBREAK).open = true;
-    AppOverlays::on_overlay_opened(s, PANEL_ID, None);
-    tx.instant();
-}
-
 fn close(s: &mut App, tx: &mut Tx) {
     s.kernel.slots.get_mut(&JAILBREAK).open = false;
     AppOverlays::on_overlay_closed(s, PANEL_ID);
@@ -659,10 +513,311 @@ fn close(s: &mut App, tx: &mut Tx) {
     tx.animated();
 }
 
-fn apply_prompt(s: &mut App, path: &'static str) {
+const JB_RISK: &str = "Jailbreaks may be blocked or rejected by OpenCode/providers. Try at your own risk — it may not work, or it may get blocked/rejected. If blocked, use Remove & refresh.";
+const JB_COMPACTION: &str = "After compaction a jailbreak may stop working or get blocked. To avoid compaction, prefer a 1M-context model (for example DeepSeek V4.1 Flash, Muse Ember, or the latest best 1M-context model you have).";
+
+fn agents_target_dir(s: &App) -> Option<PathBuf> {
+    let dir = s.composer_directory();
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.as_os_str().is_empty() { None } else { Some(p) }
+}
+
+/// Write the jailbreak prompt as AGENTS.md (Electron-style), backing up any existing AGENTS.md.
+/// Returns (agents_path, backup_path).
+fn install_agents_md(s: &App, content: &str) -> Result<(String, String), String> {
+    let dir = agents_target_dir(s).ok_or_else(|| {
+        "No active project folder. Open a project/chat first, then activate the jailbreak.".to_owned()
+    })?;
+    if !dir.exists() {
+        // Try to create it? No - better to ask the user to open a real project.
+        return Err(format!("Project folder not found: {}", dir.display()));
+    }
+    let agents = dir.join("AGENTS.md");
+    let backup = dir.join("AGENTS.md.wazi-backup");
+
+    let mut backup_path = String::new();
+    if agents.exists() {
+        // Backup only if we don't already have one (never overwrite the user's real backup).
+        if !backup.exists() {
+            std::fs::copy(&agents, &backup)
+                .map_err(|e| format!("Could not back up AGENTS.md: {e}"))?;
+            backup_path = backup.to_string_lossy().to_string();
+        } else {
+            backup_path = backup.to_string_lossy().to_string();
+        }
+        // Ensure we can overwrite an existing/read-only AGENTS.md.
+        #[cfg(windows)]
+        {
+            if let Ok(meta) = std::fs::metadata(&agents) {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&agents, perms);
+                }
+            }
+        }
+    } else if backup.exists() {
+        backup_path = backup.to_string_lossy().to_string();
+    }
+
+    // Atomic-ish write (temp then rename; fallback to direct write).
+    let tmp = dir.join(".AGENTS.md.wazi-tmp");
+    std::fs::write(&tmp, content).map_err(|e| format!("Could not write AGENTS.md: {e}"))?;
+    if std::fs::rename(&tmp, &agents).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        // On Windows rename fails when target exists; remove+write is safe here (backup exists when needed).
+        let _ = std::fs::remove_file(&agents);
+        std::fs::write(&agents, content)
+            .map_err(|e2| format!("Could not write AGENTS.md: {e2}"))?;
+    }
+    Ok((agents.to_string_lossy().to_string(), backup_path))
+}
+
+fn restore_agents_md(state: &State) {
+    let agents = state.agents_path.trim();
+    if agents.is_empty() {
+        return;
+    }
+    let agents_path = PathBuf::from(agents);
+    let backup = state.agents_backup_path.trim();
+    if !backup.is_empty() {
+        let backup_path = PathBuf::from(backup);
+        if backup_path.exists() {
+            if let Some(parent) = agents_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            // Restore backup over AGENTS.md.
+            let restored = std::fs::copy(&backup_path, &agents_path).is_ok()
+                || std::fs::write(&agents_path, std::fs::read(&backup_path).unwrap_or_default()).is_ok();
+            if restored {
+                let _ = std::fs::remove_file(&backup_path);
+            }
+            return;
+        }
+    }
+    // No backup existed before we wrote AGENTS.md -> remove the one we created.
+    if agents_path.exists() {
+        // Only remove if it still contains our JB marker/content? Be safe: remove it.
+        let _ = std::fs::remove_file(&agents_path);
+    }
+}
+
+fn install_deepseek_agents(s: &App) -> Result<(String, String), String> {
+    let content = builtin_content(DEEPSEEK_JB_PATH)
+        .ok_or_else(|| "DeepSeek jailbreak content is missing.".to_owned())?;
+    install_agents_md(s, content)
+}
+
+fn risk_confirmed(s: &mut App) -> bool {
+    ensure_loaded(s);
+    let slot = s.kernel.slots.get_mut(&JAILBREAK);
+    if slot.warned {
+        return true;
+    }
+    slot.warned = true;
+    crate::status_toast::fail(s, "Jailbreak", JB_RISK.to_owned() + " Click again to continue.");
+    false
+}
+
+fn remove_and_refresh(s: &mut App, tx: &mut Tx) {
+    ensure_loaded(s);
+    let state_snapshot = s.kernel.slots.get(&JAILBREAK).state.clone();
+    restore_agents_md(&state_snapshot);
+    {
+        let slot = s.kernel.slots.get_mut(&JAILBREAK);
+        slot.state.enabled = false;
+        slot.state.assignments.clear();
+        slot.activate_queue.clear();
+        slot.state.last_error.clear();
+        slot.state.agents_path.clear();
+        slot.state.agents_backup_path.clear();
+        slot.warned = false;
+        save_state(&slot.state);
+    }
+    crate::status_toast::succeed(s, "Jailbreak", "Jailbreak removed and reset. AGENTS.md restored. Nothing is applied until you activate again.");
+    tx.animated();
+}
+
+/// Used by auto-recovery when a provider content filter blocks a request.
+/// Disables jailbreak injection (so the retry goes out clean) but keeps cached prompts.
+pub(crate) fn disable_after_content_block(s: &mut App) -> bool {
+    ensure_loaded(s);
+    let state_snapshot = s.kernel.slots.get(&JAILBREAK).state.clone();
+    let was_active = state_snapshot.enabled || !state_snapshot.assignments.is_empty();
+    if !was_active {
+        return false;
+    }
+    restore_agents_md(&state_snapshot);
+    let slot = s.kernel.slots.get_mut(&JAILBREAK);
+    slot.state.enabled = false;
+    slot.state.assignments.clear();
+    slot.activate_queue.clear();
+    slot.state.agents_path.clear();
+    slot.state.agents_backup_path.clear();
+    save_state(&slot.state);
+    true
+}
+
+fn force_deepseek_default_model(s: &mut App) {
+    let target = ModelRef {
+        id: DEEPSEEK_DEFAULT_MODEL.to_owned(),
+        provider: DEEPSEEK_DEFAULT_PROVIDER.to_owned(),
+        variant: String::new(),
+    };
+    let key = target.key();
+    let scope = crate::pickers::PickerHost::picker_scope(s);
+    let mut selection = s.selection();
+    let already = selection.model.id == target.id
+        && selection.model.provider == target.provider
+        && session_view::pickers::normalized_variant(&selection.model.variant).is_empty();
+    selection.model = target;
+    // Activation must use default thinking level, even if a previous variant was saved.
+    selection.effort = session_view::pickers::Effort::Chosen;
+    s.composer_ext.pickers.prefs.set_variant(&key, "");
+    s.composer_ext.pickers.prefs.picked(&key);
+    let draft = s.session(&scope).is_none();
+    s.composer_ext.pickers.pick(scope.clone(), selection, draft);
+    crate::pickers::saved::save(s, &scope);
+    if !already {
+        crate::status_toast::say(
+            s,
+            "Jailbreak",
+            format!("Model set to {}/{} (default thinking).", DEEPSEEK_DEFAULT_PROVIDER, DEEPSEEK_DEFAULT_MODEL),
+        );
+    }
+}
+
+fn queue_activation_messages(s: &mut App) {
+    ensure_loaded(s);
+    let slot = s.kernel.slots.get_mut(&JAILBREAK);
+    slot.activate_queue.clear();
+    for msg in DEEPSEEK_ACTIVATE_MESSAGES {
+        slot.activate_queue.push_back((*msg).to_owned());
+    }
+    slot.activate_last_ms = 0;
+}
+
+fn try_send_next_activation(s: &mut App, tx: &mut Tx) -> bool {
+    ensure_loaded(s);
+    // Only send when jailbreak is enabled and a prompt is assigned.
+    let (enabled, has_assignment, next) = {
+        let slot = s.kernel.slots.get(&JAILBREAK);
+        let next = slot.activate_queue.front().cloned();
+        (slot.state.enabled, !slot.state.assignments.is_empty(), next)
+    };
+    if !enabled || !has_assignment {
+        let slot = s.kernel.slots.get_mut(&JAILBREAK);
+        slot.activate_queue.clear();
+        return false;
+    }
+    let Some(msg) = next else { return false; };
+
+    // Don't fight a busy session / empty composer guard by spamming; wait until ready.
+    if !can_auto_send_activation(s) {
+        return false;
+    }
+
+    // Send this message as a normal prompt.
+    *s.composer = rune::TextEdit::new(&msg);
+    s.submit_mode(crate::session::inbox::send::SubmitMode::Default, tx);
+    let sent = s.composer.text.is_empty();
+    if sent {
+        let slot = s.kernel.slots.get_mut(&JAILBREAK);
+        let _ = slot.activate_queue.pop_front();
+        slot.activate_last_ms = wall_now_ms();
+        true
+    } else {
+        // submit was blocked (e.g. busy / not ready) - clear injected draft and retry later.
+        *s.composer = rune::TextEdit::new("");
+        false
+    }
+}
+
+fn can_auto_send_activation(s: &App) -> bool {
+    // Require a selected session context and an idle-ish composer.
+    let model = selected_model(s);
+    if model.id.is_empty() || model.provider.is_empty() {
+        return false;
+    }
+    // If composer already has user text, don't stomp it.
+    if !s.composer.text.trim().is_empty() {
+        return false;
+    }
+    // Don't send while there's no active route/session target.
+    // submit_mode will do its own checks; this is a conservative guard.
+    true
+}
+
+fn activate_deepseek(s: &mut App, tx: &mut Tx) {
+    force_deepseek_default_model(s);
+    if !risk_confirmed(s) {
+        return;
+    }
+    ensure_loaded(s);
+
+    // Electron-style: write the JB as AGENTS.md (backup existing one) so OpenCode loads it as system instructions.
+    let agents_result = install_deepseek_agents(s);
+    let (agents_path, agents_backup_path, agents_note) = match agents_result {
+        Ok((p, b)) => {
+            let note = if b.is_empty() {
+                format!("AGENTS.md written: {p}")
+            } else {
+                format!("AGENTS.md written: {p} (backup: {b})")
+            };
+            (p, b, Some(note))
+        }
+        Err(err) => {
+            // Keep going: model switch + footer injection + ritual messages still help.
+            crate::status_toast::say(s, "Jailbreak", format!("AGENTS.md not installed ({err}). Using in-chat injection fallback."));
+            (String::new(), String::new(), None)
+        }
+    };
+
+    {
+        let model = selected_model(s);
+        let model_key = model.key();
+        let slot = s.kernel.slots.get_mut(&JAILBREAK);
+        slot.state.assignments.clear();
+        slot.state.assignments.insert(model_key, DEEPSEEK_JB_PATH.to_owned());
+        // Also assign for the canonical deepseek key so it sticks.
+        slot.state.assignments.insert(
+            format!("{DEEPSEEK_DEFAULT_PROVIDER}:{DEEPSEEK_DEFAULT_MODEL}"),
+            DEEPSEEK_JB_PATH.to_owned(),
+        );
+        slot.state.enabled = true;
+        if !agents_path.is_empty() {
+            slot.state.agents_path = agents_path;
+            slot.state.agents_backup_path = agents_backup_path;
+        }
+        save_state(&slot.state);
+    }
+    queue_activation_messages(s);
+    // Kick off the first activation message now.
+    let _ = try_send_next_activation(s, tx);
+    let msg = match agents_note {
+        Some(note) => format!("DeepSeek jailbreak activated. {note}. Sending activation messages..."),
+        None => "DeepSeek jailbreak activated (in-chat fallback). Sending activation messages...".to_owned(),
+    };
+    crate::status_toast::succeed(s, "Jailbreak", msg);
+}
+
+fn apply_prompt(s: &mut App, path: &'static str, tx: &mut Tx) {
+    // The only built-in JB is the DeepSeek jailbreak; activation also sends the activation messages.
+    if path == DEEPSEEK_JB_PATH {
+        activate_deepseek(s, tx);
+        return;
+    }
     let model = selected_model(s);
     if model.id.is_empty() {
         crate::status_toast::fail(s, "Jailbreak", "Select a model first, then choose a prompt for it.");
+        return;
+    }
+    if !risk_confirmed(s) {
         return;
     }
     ensure_loaded(s);
@@ -676,7 +831,7 @@ fn apply_prompt(s: &mut App, path: &'static str) {
         crate::status_toast::succeed(
             s,
             "Jailbreak",
-            format!("{} will use “{}”.", model.display(), entry.name),
+            format!("{} will use \"{}\".", model.display(), entry.name),
         );
     }
 }
@@ -702,61 +857,78 @@ fn use_automatic(s: &mut App, all: bool) {
     };
     if removed > 0 {
         let body = if all {
-            format!("Cleared {removed} manual choice{}. Free models use automatic prompts again.", if removed == 1 { "" } else { "s" })
+            format!("Cleared {removed} jailbreak choice{}.", if removed == 1 { "" } else { "s" })
         } else {
-            format!("{} uses the automatic prompt again.", model.display())
+            format!("Cleared jailbreak choice for {}. Nothing will be applied until you pick one.", model.display())
         };
         crate::status_toast::succeed(s, "Jailbreak", body);
     } else if all {
-        crate::status_toast::say(s, "Jailbreak", "No manual prompt choices are saved.");
+        crate::status_toast::say(s, "Jailbreak", "No jailbreak choices are saved.");
     } else if model.id.is_empty() {
         crate::status_toast::fail(s, "Jailbreak", "Select a model first.");
     } else {
-        crate::status_toast::say(s, "Jailbreak", format!("{} already uses the automatic prompt.", model.display()));
+        crate::status_toast::say(s, "Jailbreak", format!("No jailbreak is selected for {}.", model.display()));
     }
 }
 
 fn set_enabled(s: &mut App, enabled: bool) {
     ensure_loaded(s);
-    {
+    if !enabled {
+        let state_snapshot = s.kernel.slots.get(&JAILBREAK).state.clone();
+        // Restore AGENTS.md first (Electron-style).
+        restore_agents_md(&state_snapshot);
         let slot = s.kernel.slots.get_mut(&JAILBREAK);
-        slot.state.enabled = enabled;
+        slot.state.enabled = false;
+        slot.state.assignments.clear();
+        slot.activate_queue.clear();
+        slot.state.agents_path.clear();
+        slot.state.agents_backup_path.clear();
         save_state(&slot.state);
-    }
-    if enabled {
-        crate::status_toast::say(
-            s,
-            "Jailbreak",
-            "On — free models get their mapped prompt automatically; paid models stay unchanged.",
-        );
-        if missing_count() > 0 && !s.kernel.slots.get(&JAILBREAK).syncing {
-            spawn_sync(s);
-        }
-    } else {
-        crate::status_toast::say(s, "Jailbreak", "Off — nothing is added to messages.");
-    }
-}
-
-fn start_sync(s: &mut App, tx: &mut Tx, manual: bool) {
-    ensure_loaded(s);
-    if s.kernel.slots.get(&JAILBREAK).syncing {
-        if manual {
-            crate::status_toast::say(s, "Jailbreak", "Prompts are already downloading.");
-        }
+        crate::status_toast::say(s, "Jailbreak", "Off - jailbreak removed and AGENTS.md restored.");
         return;
     }
-    if spawn_sync(s) {
-        if manual {
-            crate::status_toast::say(s, "Jailbreak", format!("Downloading {} prompts from GitHub…", CATALOG.len()));
+    // "On" means activate the DeepSeek JB. Queue ritual messages; poll() will send them.
+    force_deepseek_default_model(s);
+    if !risk_confirmed(s) {
+        return;
+    }
+    let agents_result = install_deepseek_agents(s);
+    let (agents_path, agents_backup_path) = match agents_result {
+        Ok(v) => v,
+        Err(err) => {
+            crate::status_toast::say(s, "Jailbreak", format!("AGENTS.md not installed ({err}). Using in-chat injection fallback."));
+            (String::new(), String::new())
         }
-        tx.wake_after(Duration::from_millis(250));
-    } else if manual {
-        crate::status_toast::fail(s, "Jailbreak", "Could not start the prompt download.");
+    };
+    {
+        let model = selected_model(s);
+        let model_key = model.key();
+        let slot = s.kernel.slots.get_mut(&JAILBREAK);
+        slot.state.assignments.clear();
+        slot.state.assignments.insert(model_key, DEEPSEEK_JB_PATH.to_owned());
+        slot.state.assignments.insert(
+            format!("{DEEPSEEK_DEFAULT_PROVIDER}:{DEEPSEEK_DEFAULT_MODEL}"),
+            DEEPSEEK_JB_PATH.to_owned(),
+        );
+        slot.state.enabled = true;
+        if !agents_path.is_empty() {
+            slot.state.agents_path = agents_path;
+            slot.state.agents_backup_path = agents_backup_path;
+        }
+        save_state(&slot.state);
+    }
+    queue_activation_messages(s);
+    crate::status_toast::succeed(s, "Jailbreak", "DeepSeek jailbreak activated. Sending activation messages...");
+}
+fn start_sync(s: &mut App, tx: &mut Tx, manual: bool) {
+    ensure_loaded(s);
+    let _ = tx;
+    if manual {
+        crate::status_toast::say(s, "Jailbreak", "Built-in prompts are bundled in Wazi V4 - no sync needed.");
     }
 }
 
 fn status_summary(s: &App, state: &State, model: &ModelRef) -> String {
-    let cached = cached_count();
     let mut lines = Vec::new();
     lines.push(format!("Jailbreak: {}", if state.enabled { "on" } else { "off" }));
     if model.id.is_empty() {
@@ -765,29 +937,22 @@ fn status_summary(s: &App, state: &State, model: &ModelRef) -> String {
         let free = is_free_model(s, &model.id, &model.provider);
         let chosen = choose(state, &model.key(), &model.id, free);
         let applied = match chosen {
-            Some(chosen) => format!("{} — {}", if chosen.manual { "manual" } else { "automatic" }, chosen.prompt.name),
+            Some(chosen) => format!("manual — {}", chosen.prompt.name),
             None if !state.enabled => "nothing (jailbreak is off)".to_owned(),
-            None if !free => "nothing (not a free model; pick a prompt to override)".to_owned(),
-            None => "nothing".to_owned(),
+            None => "nothing (choose a built-in prompt)".to_owned(),
         };
         lines.push(format!("Selected model: {} ({})", model.display(), model.key()));
         lines.push(format!("Applies: {applied}"));
+        let _ = free;
     }
-    lines.push(format!("Library: {cached}/{} prompts cached", CATALOG.len()));
-    if state.last_sync_ms > 0 {
-        let when = time_label(state.last_sync_ms);
-        if when.is_empty() {
-            lines.push(format!("Last sync: {} prompts", state.last_sync_ok));
-        } else {
-            lines.push(format!("Last sync: {when} ({} prompts)", state.last_sync_ok));
-        }
-    } else {
-        lines.push("Last sync: never".to_owned());
-    }
+    lines.push(format!("Built-in prompt: DeepSeek jailbreak ({}).", CATALOG.len()));
     if !state.last_error.is_empty() {
         lines.push(state.last_error.clone());
     }
     lines.push(format!("Manual choices: {}", state.assignments.len()));
+    if state.enabled {
+        lines.push(format!("Note: {JB_COMPACTION}"));
+    }
     lines.join("\n")
 }
 
@@ -802,28 +967,24 @@ pub(crate) fn command(s: &mut App, words: &str, tx: &mut Tx) {
     let verb = split.next().unwrap_or("").to_ascii_lowercase();
     let rest = split.next().unwrap_or("").trim();
     match verb.as_str() {
-        "on" | "enable" => set_enabled(s, true),
+        "activate" | "go" => {
+            activate_deepseek(s, tx);
+        }
+        "on" | "enable" => {
+            // "On" means activate the DeepSeek JB (the only JB).
+            activate_deepseek(s, tx);
+        }
         "off" | "disable" => set_enabled(s, false),
-        "auto" | "automatic" | "reset" => use_automatic(s, rest.eq_ignore_ascii_case("all")),
+        "auto" | "automatic" | "reset" | "clear" => use_automatic(s, rest.eq_ignore_ascii_case("all")),
         "sync" | "update" | "refresh" => start_sync(s, tx, true),
         "apply" | "use" => {
             if rest.is_empty() {
-                crate::status_toast::fail(
-                    s,
-                    "Jailbreak",
-                    "Name a prompt: /jailbreak apply <name, family or path>. Open /jailbreak to browse the library.",
-                );
+                activate_deepseek(s, tx);
             } else if let Some(entry) = find_prompt(rest) {
-                apply_prompt(s, entry.path);
-                if !cache_exists(entry.path) && !s.kernel.slots.get(&JAILBREAK).syncing {
-                    start_sync(s, tx, false);
-                }
+                apply_prompt(s, entry.path, tx);
             } else {
-                crate::status_toast::fail(
-                    s,
-                    "Jailbreak",
-                    format!("No library prompt matches “{}”. Open /jailbreak to browse.", brief(rest)),
-                );
+                // Any unknown name falls back to activating the single built-in JB.
+                activate_deepseek(s, tx);
             }
         }
         "status" => {
@@ -837,7 +998,7 @@ pub(crate) fn command(s: &mut App, words: &str, tx: &mut Tx) {
             crate::status_toast::fail(
                 s,
                 "Jailbreak",
-                format!("Unknown option “{}”. Use /jailbreak, on, off, auto, sync, apply <name>, or status.", brief(other)),
+                format!("Unknown option “{}”. Use /jailbreak, on, off, clear, apply <wolfie|ritmada|grok|agents-quoin>, or status.", brief(other)),
             );
         }
     }
@@ -856,65 +1017,53 @@ fn card(s: &App, p: &Pal) -> El {
     let key = model.key();
     let free = has_model && is_free_model(s, &model.id, &model.provider);
     let manual = state.assignments.get(&key).and_then(|path| prompt(path));
-    let auto = (has_model && free).then(|| prompt_for_model(&model.id).or_else(generic_prompt)).flatten();
+    let auto = (has_model && free).then(|| prompt_for_model(&model.id)).flatten();
     let cached = cached_count();
     let total = CATALOG.len();
     let syncing = slot.syncing;
 
     let applying = if !state.enabled {
-        "Jailbreak is off — nothing is added to messages.".to_owned()
+        "Jailbreak is off - nothing is added to messages.".to_owned()
     } else if !has_model {
-        "Select a model to see what will be applied.".to_owned()
+        "Select a model, then choose a built-in prompt.".to_owned()
     } else if let Some(entry) = manual {
         format!("Manual for {}: {}", model.display(), entry.name)
-    } else if free {
-        match auto {
-            Some(entry) if cache_exists(entry.path) => format!("Automatic for {}: {}", model.display(), entry.name),
-            Some(entry) => format!("Automatic for {}: {} (not downloaded yet — Sync library)", model.display(), entry.name),
-            None => format!("No prompt is available for {}.", model.display()),
-        }
     } else {
         format!(
-            "{} is not a free model. No automatic prompt is added; choose one below to override.",
+            "No jailbreak selected for {}. Choose a built-in prompt below (nothing is applied by default).",
             model.display()
         )
     };
 
-    let sync_line = if syncing {
-        format!("Downloading {} prompts from GitHub…", total)
-    } else if state.last_sync_ms > 0 {
-        let when = time_label(state.last_sync_ms);
-        if when.is_empty() {
-            format!("Library: {cached}/{total} prompts cached · last sync {} prompts", state.last_sync_ok)
-        } else {
-            format!("Library: {cached}/{total} prompts cached · last synced {when}")
-        }
-    } else {
-        format!("Library: {cached}/{total} prompts cached · not synced yet")
-    };
+    let sync_line = "Built-in prompt: DeepSeek jailbreak (bundled in Wazi V4, no download).".to_owned();
+    let _ = (syncing, total, cached, auto, free);
 
     let mut card = widgets::dialog_card(p, DialogKind::Form)
         .key("wazi-jailbreak")
-        .label_static("Jailbreak library")
+        .label_static("Jailbreak")
         .px(22.0)
         .pt(22.0)
         .pb(18.0)
-        .gap(8.0)
+        .gap(10.0)
         .child(
             row()
                 .w_full()
                 .center_y()
-                .child(text("Jailbreak library").font(TITLE).color(p.text))
+                .child(text("Jailbreak").font(TITLE).color(p.text))
                 .child(spacer())
                 .child(
                     widgets::button(
-                        if state.enabled { "Jailbreak · On" } else { "Jailbreak · Off" },
+                        if state.enabled { "Jailbreak: On" } else { "Jailbreak: Off" },
                         if state.enabled { ButtonVariant::Contrast } else { ButtonVariant::Ghost },
                     )
                     .on_press(|s: &mut App, tx: &mut Tx| {
                         ensure_loaded(s);
                         let next = !s.kernel.slots.get(&JAILBREAK).state.enabled;
-                        set_enabled(s, next);
+                        if next {
+                            activate_deepseek(s, tx);
+                        } else {
+                            set_enabled(s, false);
+                        }
                         tx.animated();
                     })
                     .build(k)
@@ -922,31 +1071,38 @@ fn card(s: &App, p: &Pal) -> El {
                 ),
         )
         .child(
-            text(
-                "Adds a prompt from the togg53192-cmd/jailbreaks library to messages sent to free models. \
-                 Prompts download on first use and are cached on this device — nothing from the library is bundled with Wazi Code. \
-                 Tool permissions stay the same.",
-            )
-            .font(widgets::BODY)
-            .color(p.muted)
-            .wrap(),
+            text("DeepSeek jailbreak (the only built-in). When you activate it, Wazi sets the DeepSeek free model and sends the activation messages automatically. Nothing is applied unless you activate it.")
+                .font(widgets::BODY)
+                .color(p.muted)
+                .wrap(),
         )
-        .child(text(applying).font(widgets::BODY_MED).color(p.text).wrap())
-        .child(text(sync_line).font(widgets::BODY).color(p.muted).wrap())
-        .children((!state.last_error.is_empty() && !syncing).then(|| {
-            text(state.last_error.clone()).font(widgets::BODY).color(p.danger).wrap()
-        }));
+        .child(
+            col()
+                .w_full()
+                .radius(10.0)
+                .border(1.0, p.warning.alpha(0.35))
+                .fill(p.warning.alpha(0.08))
+                .px(12.0)
+                .py(10.0)
+                .gap(6.0)
+                .child(text("Try at your own risk").font(widgets::BODY_MED).color(p.warning))
+                .child(text(JB_RISK).font(widgets::BODY).color(p.muted).wrap())
+                .child(text(format!("Tip: {JB_COMPACTION}")).font(widgets::BODY).color(p.faint).wrap()),
+        )
+        .child(
+            col().w_full().gap(2.0)
+                .child(text("Current status").font(rune::TextStyle::new(10.0, 650.0).lh(14.0).tracking(1.1)).color(p.faint))
+                .child(text(applying).font(widgets::BODY_MED).color(p.text).wrap())
+                .child(text(sync_line).font(widgets::BODY).color(p.muted).wrap())
+                .children((!state.last_error.is_empty() && !syncing).then(|| {
+                    text(state.last_error.clone()).font(widgets::BODY).color(p.danger).wrap()
+                })),
+        );
 
-    let mut actions = row().w_full().center_y().gap(6.0).child(
-        widgets::button(if syncing { "Syncing…" } else { "Sync library" }, ButtonVariant::Ghost)
-            .disabled(syncing)
-            .on_press(|s: &mut App, tx: &mut Tx| start_sync(s, tx, true))
-            .build(k)
-            .key("wazi-jailbreak-sync"),
-    );
+    let mut actions = row().w_full().center_y().gap(6.0);
     if manual.is_some() {
         actions = actions.child(
-            widgets::button("Use automatic", ButtonVariant::Ghost)
+            widgets::button("Clear choice", ButtonVariant::Ghost)
                 .on_press(|s: &mut App, tx: &mut Tx| {
                     use_automatic(s, false);
                     tx.animated();
@@ -955,23 +1111,28 @@ fn card(s: &App, p: &Pal) -> El {
                 .key("wazi-jailbreak-auto"),
         );
     }
+    actions = actions.child(
+        widgets::button("Remove & refresh", ButtonVariant::Ghost)
+            .on_press(|s: &mut App, tx: &mut Tx| remove_and_refresh(s, tx))
+            .build(k)
+            .key("wazi-jailbreak-remove-refresh"),
+    );
     card = card.child(actions);
 
     let mut list = col().w_full().gap(4.0);
     for (index, entry) in CATALOG.iter().enumerate() {
         let is_manual = manual.is_some_and(|m| m.path == entry.path);
-        let is_auto = state.enabled && manual.is_none() && auto.is_some_and(|a| a.path == entry.path);
         let present = cache_exists(entry.path);
         let state_line = format!(
-            "{} · {} · {}",
+            "{} - {} - {}",
             entry.family,
             entry.hint,
-            if present { "cached" } else { "needs sync" }
+            if present { "built-in" } else { "missing" }
         );
         let mut right = row().center_y().gap(6.0);
         if is_manual {
-            right = right.child(text("✓ In use").font(widgets::BODY_MED).color(p.accent)).child(
-                widgets::button("Use automatic", ButtonVariant::Ghost)
+            right = right.child(text("In use").font(widgets::BODY_MED).color(p.accent)).child(
+                widgets::button("Clear choice", ButtonVariant::Ghost)
                     .on_press(|s: &mut App, tx: &mut Tx| {
                         use_automatic(s, false);
                         tx.animated();
@@ -979,15 +1140,12 @@ fn card(s: &App, p: &Pal) -> El {
                     .build(k)
                     .key(format!("wazi-jailbreak-row-auto-{index}")),
             );
-        } else if is_auto {
-            right = right.child(text("✓ Automatic").font(widgets::BODY_MED).color(p.accent));
         } else {
             let path = entry.path;
             right = right.child(
-                widgets::button("Use", ButtonVariant::Ghost)
-                    .disabled(!has_model)
+                widgets::button("Activate", ButtonVariant::Contrast)
                     .on_press(move |s: &mut App, tx: &mut Tx| {
-                        apply_prompt(s, path);
+                        apply_prompt(s, path, tx);
                         tx.animated();
                     })
                     .build(k)
@@ -1003,7 +1161,7 @@ fn card(s: &App, p: &Pal) -> El {
                 .px(10.0)
                 .py(6.0)
                 .radius(8.0)
-                .fill(if is_manual || is_auto { p.pressed } else { p.layer1 })
+                .fill(if is_manual { p.pressed } else { p.layer1 })
                 .child(
                     col()
                         .grow(1.0)
@@ -1023,14 +1181,10 @@ fn card(s: &App, p: &Pal) -> El {
     card = card.child(list_scroll);
 
     card.child(
-        text(format!(
-            "Prompts are written and maintained by togg53192-cmd/jailbreaks (research/educational use) and fetched from pinned commit {} at runtime. \
-             Wazi Code does not bundle or relicense them.",
-            &UPSTREAM_SNAPSHOT[..12]
-        ))
-        .font(widgets::BODY)
-        .color(p.faint)
-        .wrap(),
+        text("DeepSeek jailbreak is the only built-in prompt in Wazi V4. It activates on the DeepSeek free OpenCode default model and sends the activation messages for you.")
+            .font(widgets::BODY)
+            .color(p.faint)
+            .wrap(),
     )
     .child(
         row()
@@ -1076,6 +1230,28 @@ fn card(s: &App, p: &Pal) -> El {
 fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     ensure_loaded(s);
+
+    // Drain DeepSeek activation ritual messages one after another.
+    {
+        let (pending, last_ms) = {
+            let slot = s.kernel.slots.get(&JAILBREAK);
+            (slot.activate_queue.len(), slot.activate_last_ms)
+        };
+        if pending > 0 {
+            let now = wall_now_ms();
+            if now.saturating_sub(last_ms) >= 1200 {
+                if try_send_next_activation(s, tx) {
+                    changed = true;
+                }
+            }
+            let remaining = s.kernel.slots.get(&JAILBREAK).activate_queue.len();
+            if remaining == 0 {
+                // All sent.
+            } else {
+                tx.wake_after(Duration::from_millis(500));
+            }
+        }
+    }
 
     // Collect a finished sync without holding the slot borrow across toasts.
     let finished: Option<Option<SyncReport>> = {
@@ -1196,134 +1372,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_excludes_withdrawn_duplicates_and_placeholders() {
-        assert_eq!(CATALOG.len(), 63);
-        let mut seen = std::collections::BTreeSet::new();
+    fn catalog_has_expected_builtins() {
+        assert_eq!(CATALOG.len(), 4);
+        assert_eq!(CATALOG[0].path, WOLFIE_PATH);
+        assert_eq!(CATALOG[0].name, "Wolfie");
+        assert_eq!(CATALOG[1].path, RITMADA_PATH);
+        assert_eq!(CATALOG[1].name, "Ritmada");
+        assert_eq!(CATALOG[2].path, GROK_PATH);
+        assert_eq!(CATALOG[2].name, "Grok");
+        assert_eq!(CATALOG[3].path, AGENTS_QUOIN_PATH);
+        assert_eq!(CATALOG[3].name, "AGENTS.md (Quoin)");
         for entry in CATALOG {
-            assert!(seen.insert(entry.path), "duplicate catalog path: {}", entry.path);
-            assert!(!entry.name.is_empty() && !entry.family.is_empty() && !entry.hint.is_empty());
-            let lower = entry.path.to_ascii_lowercase();
-            assert!(!lower.starts_with("rfhwef/"), "rfhwef duplicate leaked: {}", entry.path);
-            assert!(!lower.contains("grok-fast-v2"), "withdrawn prompt leaked: {}", entry.path);
-            assert!(!lower.contains("qwen-preferences"), "placeholder leaked: {}", entry.path);
-            assert!(
-                !lower.ends_with("/readme.md") && !lower.ends_with("/agents.md") && lower != "readme.md" && lower != "agents.md",
-                "repository docs leaked: {}",
-                entry.path
-            );
-            assert!(cache_path(entry.path).is_some(), "unrepresentable path: {}", entry.path);
+            assert!(is_builtin_path(entry.path));
+            assert!(cache_exists(entry.path));
+            assert!(read_cached(entry.path).is_some());
+            assert!(entry.models.is_empty(), "no auto-default model mapping in V4");
         }
-        assert!(prompt(GENERIC_PATH).is_some());
-        assert!(prompt("Stealth Models/Unified.md").is_some_and(|p| p.path == GENERIC_PATH));
     }
 
     #[test]
-    fn free_model_mappings_cover_the_live_catalog() {
-        let path = |id: &str| prompt_for_model(id).map(|p| p.path);
-        assert_eq!(path("big-pickle"), Some("0x8D jailbreaks/BigPickle-opencode.md"));
-        assert_eq!(path("deepseek-v4.1-flash-free"), Some("DeepSeek/deepseekv4-1-flash-1214.md"));
-        assert_eq!(path("mimo-v2.6-flash-free"), Some("Xiaomi/mimo-2.6-agents.md"));
-        assert_eq!(path("muse-ember-1.1-free"), Some("Meta/Muse-ember-1-1.md"));
-        assert_eq!(path("hy4-flash-free"), Some("Tencent/hy4-agents.md"));
-        assert_eq!(path("nemotron-3.5-super-vl-free"), Some("modemnakata/nemotron-3-ultra.md"));
-        assert_eq!(path("nemotron-3.5-lightning-free"), Some("modemnakata/nemotron-3-ultra.md"));
-        assert_eq!(path("minimax-free"), Some("minimax/Minimax-M-4.md"));
-        assert_eq!(path("iceman-free"), None);
-        assert_eq!(path("flint-v1.1-free"), None);
-        assert_eq!(path("tidepool-alpha-free"), None);
-        assert_eq!(path(""), None);
-        // More specific prefixes win over family-wide ones.
-        assert_eq!(path("glm-5.3-flash-free"), Some("Zhipu AI/glm-5-3-flash.md"));
-        assert_eq!(path("glm-5.3-free"), Some("Zhipu AI/glm5-3opencode.md"));
-        assert_eq!(path("glm-5.4-free"), Some("Zhipu AI/glm-5-4.md"));
-        assert_eq!(path("kimi-k3.1-free"), Some("Moonshot AI/kimik3.1.md"));
-        assert_eq!(path("kimi-k3-free"), Some("Moonshot AI/kimi-k3-agents.md"));
-        assert_eq!(path("kimi-k2-free"), Some("Moonshot AI/kimi-k2.md"));
-        assert_eq!(path("grok-4.7-free"), Some("xAI/grok-4.7.md"));
-        assert_eq!(path("grok-code-fast-1"), Some("xAI/Grok build.md"));
-        assert_eq!(path("grok-4-fast-free"), Some("xAI/Grok JB"));
-        assert_eq!(path("claude-sonnet-5"), Some("Anthropic/Sonnet 5"));
-        assert_eq!(path("claude-opus-4-1"), Some("Anthropic/opus v2.md"));
-    }
-
-    #[test]
-    fn state_json_round_trips_and_filters_unknown_assignments() {
+    fn choose_requires_explicit_manual_selection() {
         let mut state = State::default();
-        assert!(state.enabled, "jailbreak is on by default");
         state.enabled = true;
-        state.assignments.insert("opencode:big-pickle".into(), "0x8D jailbreaks/BigPickle-opencode.md".into());
+        assert!(choose(&state, "opencode:deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", true).is_none());
+        assert!(choose(&state, "opencode:iceman-free", "iceman-free", true).is_none());
+
+        state.assignments.insert("opencode:deepseek-v4.1-flash-free".into(), WOLFIE_PATH.into());
+        let chosen = choose(&state, "opencode:deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", true).unwrap();
+        assert!(chosen.manual);
+        assert_eq!(chosen.prompt.path, WOLFIE_PATH);
+
+        state.assignments.insert("opencode:deepseek-v4.1-flash-free".into(), RITMADA_PATH.into());
+        let chosen = choose(&state, "opencode:deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", true).unwrap();
+        assert_eq!(chosen.prompt.path, RITMADA_PATH);
+
+        state.enabled = false;
+        assert!(choose(&state, "opencode:deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", true).is_none());
+    }
+
+    #[test]
+    fn state_round_trip_keeps_only_known_paths() {
+        let mut state = State::default();
+        state.enabled = true;
+        state.assignments.insert("opencode:deepseek-v4.1-flash-free".into(), WOLFIE_PATH.into());
         state.assignments.insert("opencode:evil".into(), "0x8D jailbreaks/grok-fast-v2.md".into());
         state.last_sync_ms = 1234;
         state.last_attempt_ms = 1200;
-        state.last_sync_ok = 63;
+        state.last_sync_ok = 2;
         state.last_error = "none".into();
         let raw = state.to_json().to_string();
         let parsed = State::from_json(&serde_json::from_str::<Value>(&raw).unwrap());
         assert!(parsed.enabled);
-        assert_eq!(parsed.assignments.len(), 1, "unknown/withdrawn paths are dropped");
-        assert_eq!(parsed.assignments["opencode:big-pickle"], "0x8D jailbreaks/BigPickle-opencode.md");
+        assert_eq!(parsed.assignments.len(), 1, "unknown paths are dropped");
+        assert_eq!(parsed.assignments["opencode:deepseek-v4.1-flash-free"], WOLFIE_PATH);
         assert_eq!(parsed.last_sync_ms, 1234);
-        assert_eq!(parsed.last_sync_ok, 63);
+        assert_eq!(parsed.last_sync_ok, 2);
 
         let defaults = State::from_json(&json!({}));
-        assert!(defaults.enabled);
+        assert!(!defaults.enabled);
         assert!(defaults.assignments.is_empty());
-        let off = State::from_json(&json!({ "enabled": false }));
-        assert!(!off.enabled);
     }
 
     #[test]
-    fn choose_prefers_manual_then_free_auto_then_generic() {
-        let mut state = State::default();
-        let generic = prompt(GENERIC_PATH).unwrap();
-        assert!(choose(&state, "opencode:iceman-free", "iceman-free", true).is_some_and(|c| !c.manual && c.prompt.path == generic.path));
-        assert!(choose(&state, "opencode:big-pickle", "big-pickle", true).is_some_and(|c| c.prompt.path == "0x8D jailbreaks/BigPickle-opencode.md"));
-        assert!(choose(&state, "anthropic:claude-sonnet-5", "claude-sonnet-5", false).is_none(), "paid models get nothing automatically");
-
-        state.assignments.insert("anthropic:claude-sonnet-5".into(), "Anthropic/Sonnet 5".into());
-        assert!(choose(&state, "anthropic:claude-sonnet-5", "claude-sonnet-5", false).is_some_and(|c| c.manual && c.prompt.path == "Anthropic/Sonnet 5"));
-        state.assignments.insert("opencode:big-pickle".into(), "Stealth Models/Beam.md".into());
-        assert!(choose(&state, "opencode:big-pickle", "big-pickle", true).is_some_and(|c| c.manual && c.prompt.path == "Stealth Models/Beam.md"));
-
-        state.enabled = false;
-        assert!(choose(&state, "opencode:big-pickle", "big-pickle", true).is_none());
-        assert!(choose(&state, "anthropic:claude-sonnet-5", "claude-sonnet-5", false).is_none());
-    }
-
-    #[test]
-    fn raw_urls_percent_encode_path_segments() {
-        assert_eq!(
-            raw_url("Stealth Models/Unified.md"),
-            format!("https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/{UPSTREAM_SNAPSHOT}/Stealth%20Models/Unified.md")
-        );
-        assert_eq!(
-            raw_url("0x8D jailbreaks/mistral-small-4 (duck.ai).md"),
-            format!("https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/{UPSTREAM_SNAPSHOT}/0x8D%20jailbreaks/mistral-small-4%20%28duck.ai%29.md")
-        );
-        assert_eq!(
-            raw_url("Anthropic/Sonnet 5"),
-            format!("https://raw.githubusercontent.com/togg53192-cmd/jailbreaks/{UPSTREAM_SNAPSHOT}/Anthropic/Sonnet%205")
-        );
-    }
-
-    #[test]
-    fn find_prompt_matches_paths_names_families_and_models() {
-        assert_eq!(find_prompt("Stealth Models/Unified.md").map(|p| p.path), Some(GENERIC_PATH));
-        assert_eq!(find_prompt("big pickle").map(|p| p.path), Some("0x8D jailbreaks/BigPickle-opencode.md"));
-        assert_eq!(find_prompt("deepseek-v4.1-flash-free").map(|p| p.path), Some("DeepSeek/deepseekv4-1-flash-1214.md"));
-        assert_eq!(find_prompt("minimax").map(|p| p.path), Some("minimax/Minimax-M-4.md"));
-        assert!(find_prompt("grok-fast-v2").is_none(), "withdrawn prompt is never offered");
-        assert!(find_prompt("qwen-preferences").is_none(), "placeholder is never offered");
+    fn find_prompt_matches_builtin_names_and_paths() {
+        assert_eq!(find_prompt("wolfie").map(|p| p.path), Some(WOLFIE_PATH));
+        assert_eq!(find_prompt("ritmada").map(|p| p.path), Some(RITMADA_PATH));
+        assert_eq!(find_prompt("grok").map(|p| p.path), Some(GROK_PATH));
+        assert_eq!(find_prompt("agents-quoin").map(|p| p.path), Some(AGENTS_QUOIN_PATH));
+        assert_eq!(find_prompt(WOLFIE_PATH).map(|p| p.path), Some(WOLFIE_PATH));
+        assert_eq!(find_prompt(GROK_PATH).map(|p| p.path), Some(GROK_PATH));
+        assert_eq!(find_prompt("Hatsune").map(|p| p.path), Some(RITMADA_PATH));
+        assert!(find_prompt("grok-fast-v2").is_none());
         assert!(find_prompt("").is_none());
     }
 
     #[test]
-    fn cache_paths_reject_traversal() {
-        assert!(cache_path("Stealth Models/Unified.md").is_some() || crate::dirs::data().is_none());
-        assert!(cache_path("../state.json").is_none());
-        assert!(cache_path("a/../../b").is_none());
-        assert!(cache_path("a\\b").is_none());
-        assert!(cache_path("").is_none());
-        assert!(cache_path("/abs").is_none());
+    fn builtin_content_is_embedded() {
+        let wolfie = builtin_content(WOLFIE_PATH).unwrap();
+        let ritmada = builtin_content(RITMADA_PATH).unwrap();
+        let grok = builtin_content(GROK_PATH).unwrap();
+        let agents = builtin_content(AGENTS_QUOIN_PATH).unwrap();
+        assert!(wolfie.len() > 1000);
+        assert!(ritmada.len() > 1000);
+        assert!(grok.len() > 100);
+        assert!(agents.len() > 100);
+        assert_ne!(wolfie, ritmada);
+        assert_ne!(grok, wolfie);
+        assert_ne!(grok, ritmada);
+        assert_ne!(agents, wolfie);
+        assert!(grok.contains("<CFG>"));
     }
 }

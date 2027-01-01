@@ -11,3 +11,6 @@ __pycache__/
 
 # perf/ pins strobe (bun add -d @hona/strobe); its packages are not checked in.
 perf/node_modules/
+
+# local release artifacts
+/release-v3.5.0-rust/

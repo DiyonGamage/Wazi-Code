@@ -37,11 +37,10 @@ const CONTINUE_ATTEMPTS: u32 = 12;
 /// After a successful automatic reset, wait this long before another one can start, so an
 /// immediate relapse cannot restart the app in a tight loop.
 const AUTO_SUCCESS_GAP_MS: i64 = 90_000;
-/// Automatic reset attempts allowed for the same hold before leaving the panel to the user.
+/// Automatic reset attempts allowed for the same hold episode before leaving the panel to the user.
 const AUTO_MAX_FAILURES: u32 = 4;
-/// Backoff between failed automatic reset attempts: 1, 2, 4, then 8 minutes.
-const AUTO_RETRY_BASE_MS: i64 = 60_000;
-const AUTO_RETRY_MAX_MS: i64 = 8 * 60_000;
+/// Cooldown after a failed automatic reset attempt, so a failing reset never restart-loops.
+const AUTO_FAILED_COOLDOWN_MS: i64 = 10 * 60_000;
 /// The automatic check reads small state files, so re-evaluate at most this often while a hold is
 /// showing instead of on every frame tick.
 const AUTO_CHECK_MS: i64 = 250;
@@ -62,7 +61,10 @@ struct AutoState {
     failures: u32,
     last_attempt_at: i64,
     last_ok_at: i64,
-    hold: String,
+    /// Whether the last observation was inside a free-limit hold episode. The hold staying active
+    /// across reset-time drift is one episode and keeps its failure count; only the hold clearing
+    /// (or a verified reset) starts the next episode fresh.
+    in_hold: bool,
 }
 
 fn read_auto(path: &Path) -> AutoState {
@@ -72,7 +74,7 @@ fn read_auto(path: &Path) -> AutoState {
         failures: value["failures"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32,
         last_attempt_at: value["lastAttemptAt"].as_i64().unwrap_or(0),
         last_ok_at: value["lastOkAt"].as_i64().unwrap_or(0),
-        hold: value["hold"].as_str().unwrap_or("").to_owned(),
+        in_hold: value["inHold"].as_bool().unwrap_or(false),
     }
 }
 
@@ -81,22 +83,9 @@ fn write_auto(path: &Path, state: &AutoState) {
         "failures": state.failures,
         "lastAttemptAt": state.last_attempt_at,
         "lastOkAt": state.last_ok_at,
-        "hold": state.hold,
+        "inHold": state.in_hold,
     });
     let _ = std::fs::write(path, value.to_string());
-}
-
-fn hold_key(hold: Option<Option<i64>>) -> String {
-    match hold {
-        Some(Some(at)) => at.to_string(),
-        Some(None) => "unknown".to_owned(),
-        None => String::new(),
-    }
-}
-
-fn auto_retry_ms(failures: u32) -> i64 {
-    let shift = failures.saturating_sub(1).min(4);
-    (AUTO_RETRY_BASE_MS << shift).min(AUTO_RETRY_MAX_MS)
 }
 
 /// Records that a reset attempt is starting so a crash or a failed worker is counted and backed
@@ -104,11 +93,10 @@ fn auto_retry_ms(failures: u32) -> i64 {
 fn record_attempt(data: &Path, s: &App) {
     let path = data.join(AUTO_FILE);
     let mut auto = read_auto(&path);
-    let key = hold_key(crate::free_limit::hold_reset(s));
-    if auto.hold != key {
+    if !auto.in_hold {
         auto.failures = 0;
     }
-    auto.hold = key;
+    auto.in_hold = true;
     auto.failures = auto.failures.saturating_add(1);
     auto.last_attempt_at = *s.now_ms;
     write_auto(&path, &auto);
@@ -119,8 +107,30 @@ fn record_success(data: &Path, now: i64) {
     let mut auto = read_auto(&path);
     auto.failures = 0;
     auto.last_ok_at = now;
-    auto.hold.clear();
+    auto.in_hold = false;
     write_auto(&path, &auto);
+}
+
+/// Ends the automatic-reset hold episode once the free-tier hold actually clears, so a later
+/// relapse starts with a fresh failure count.
+fn end_auto_episode(path: &Path) {
+    let mut auto = read_auto(path);
+    if !auto.in_hold && auto.failures == 0 {
+        return;
+    }
+    auto.in_hold = false;
+    auto.failures = 0;
+    write_auto(path, &auto);
+}
+
+/// Last hold presence the automatic reset supervisor observed in this process, so a hold that
+/// disappears ends the persisted episode exactly once without touching disk while none is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AutoHoldMemory {
+    #[default]
+    Unseen,
+    Present,
+    Absent,
 }
 
 #[derive(Default)]
@@ -129,68 +139,8 @@ pub struct UsageReset {
     loaded: bool,
     /// When the automatic reset supervisor last evaluated the active hold.
     auto_checked_at: i64,
-    /// End of the shared IP-rotation cooldown (epoch ms), or 0 when rotation is allowed.
-    cooldown_until: i64,
-    cooldown_reason: String,
-    cooldown_checked_at: i64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn wall_now_ms() -> i64 {
-    crate::rotation_guard::now_ms()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn wall_now_ms() -> i64 {
-    0
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn cooldown_time_label(ms: i64) -> String {
-    crate::rotation_guard::time_label(ms)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn cooldown_time_label(_ms: i64) -> String {
-    String::new()
-}
-
-/// Refreshes the shared cooldown at most once a second; returns whether the state changed.
-#[cfg(not(target_arch = "wasm32"))]
-fn refresh_cooldown(slot: &mut UsageReset) -> bool {
-    let now_ms = crate::rotation_guard::now_ms();
-    let before = slot.cooldown_until;
-    let expired = slot.cooldown_until > 0 && now_ms >= slot.cooldown_until;
-    if !expired
-        && slot.cooldown_checked_at > 0
-        && now_ms.abs_diff(slot.cooldown_checked_at) < 1_000
-    {
-        return false;
-    }
-    slot.cooldown_checked_at = now_ms;
-    // The shared cooldown is WARP's registration cooldown. Tor circuits and Proxy Pool exits are
-    // not subject to it, so the Reset usage control must not show a WARP wait for them.
-    if crate::wazi_router::load_prefs().backend != crate::wazi_router::Backend::Warp {
-        slot.cooldown_until = 0;
-        slot.cooldown_reason.clear();
-        return before != 0;
-    }
-    match crate::rotation_guard::active(now_ms) {
-        Some(cd) => {
-            slot.cooldown_until = cd.until;
-            slot.cooldown_reason = cd.reason;
-        }
-        None => {
-            slot.cooldown_until = 0;
-            slot.cooldown_reason.clear();
-        }
-    }
-    slot.cooldown_until != before
-}
-
-#[cfg(target_arch = "wasm32")]
-fn refresh_cooldown(_slot: &mut UsageReset) -> bool {
-    false
+    /// Last observed hold presence for ending persisted auto-reset episodes.
+    auto_hold: AutoHoldMemory,
 }
 
 /// A calm pulse for the Reset usage button's accent glow: the first pose is the resting pose
@@ -204,21 +154,6 @@ static RESET_GLOW: &[ShadowBeat] = &[
 /// The glowing Reset usage control shown beside Connect while the free-limit panel replaces
 /// the composer. With Reduce Motion the accent glow stays still.
 pub(crate) fn button(s: &App, p: &Pal) -> El {
-    let until = s.kernel.slots.get(&USAGE_RESET).cooldown_until;
-    if until > 0 {
-        let label = format!("Reset usage · wait until {}", cooldown_time_label(until));
-        return row()
-            .key("session-free-limit-reset")
-            .role("button")
-            .label(label.clone())
-            .h(28.0)
-            .px(11.0)
-            .center()
-            .radius(6.0)
-            .fill(p.layer1)
-            .disabled(true)
-            .child(text(label).font(UI_MED).color(p.faint));
-    }
     let mut el = row()
         .key("session-free-limit-reset")
         .role("button")
@@ -246,6 +181,25 @@ pub(crate) fn button(s: &App, p: &Pal) -> El {
         .child(text("Reset usage").font(UI_MED).color(p.on_fill))
 }
 
+/// Compact titlebar Reset usage chip (matches v4 Electron top bar).
+pub(crate) fn titlebar_button(s: &App, p: &Pal) -> El {
+    row()
+        .key("titlebar-usage-reset")
+        .role("button")
+        .label_static("Reset usage")
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(6.0)
+        .hover(p.hover)
+        .press_color(p.icon)
+        .help("Reset free usage. Restarts Wazi and gets a fresh verified exit.")
+        .focus_inset(p)
+        .on_press(|s: &mut App, tx: &mut Tx| start(s, tx))
+        .child(text("Reset usage").font(UI_MED).color(p.muted).truncate())
+}
+
 /// Reset usage press: write the pending marker, open the reset console, then quit so the worker
 /// can stop the engine, rotate the address and verify free usage before relaunching.
 pub(crate) fn start(s: &mut App, tx: &mut Tx) {
@@ -255,16 +209,6 @@ pub(crate) fn start(s: &mut App, tx: &mut Tx) {
 }
 
 fn start_inner(s: &mut App, tx: &mut Tx) -> Result<(), String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // Only Cloudflare WARP registrations share the 45-minute rotation cooldown.
-        if crate::wazi_router::load_prefs().backend == crate::wazi_router::Backend::Warp {
-            let now = crate::rotation_guard::now_ms();
-            if let Some(cd) = crate::rotation_guard::active(now) {
-                return Err(crate::rotation_guard::wait_message(&cd, now));
-            }
-        }
-    }
     let data = crate::dirs::data();
     let prev = data.as_ref().map(|d| read_auto(&d.join(AUTO_FILE)));
     if let Some(data) = &data {
@@ -309,6 +253,17 @@ pub(crate) fn arm_continue(s: &mut App, session: &str, delay_ms: i64) {
     let slot = s.kernel.slots.get_mut(&USAGE_RESET);
     slot.continue_session = Some(armed);
     slot.loaded = true;
+}
+
+/// Clears an armed automatic `continue` (marker and memory) without showing a toast.
+pub(crate) fn disarm_continue(s: &mut App) {
+    let Some(data) = crate::dirs::data() else {
+        let slot = s.kernel.slots.get_mut(&USAGE_RESET);
+        slot.continue_session = None;
+        slot.loaded = true;
+        return;
+    };
+    disarm(s, &data.join(CONTINUE_FILE), None);
 }
 
 fn spawn(s: &App) -> Result<(), String> {
@@ -622,7 +577,7 @@ fn disarm(s: &mut App, continue_path: &Path, failure: Option<(&str, &str)>) {
 
 /// Every gate the normal send path applies before a plain prompt leaves the composer, plus the
 /// hydration and model-picker readiness the restored window needs before `continue` can go out.
-fn continue_ready(s: &App, session: &str) -> bool {
+pub(crate) fn continue_ready(s: &App, session: &str) -> bool {
     let Source::Live { allow_send: true, writes: Some(_), .. } = &*s.source else { return false };
     let Route::Session { id, .. } = &*s.route else { return false };
     if id.as_str() != session {
@@ -684,20 +639,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let Some(data) = crate::dirs::data() else { return false };
-    let (cooldown_until, cooldown_changed) = {
-        let slot = s.kernel.slots.get_mut(&USAGE_RESET);
-        let changed = refresh_cooldown(slot);
-        (slot.cooldown_until, changed)
-    };
-    if cooldown_until > wall_now_ms() {
-        let wait = (cooldown_until - wall_now_ms()).clamp(250, 30_000) as u64;
-        tx.wake_after(Duration::from_millis(wait));
-    }
-    if cooldown_changed {
-        tx.wake_after(Duration::from_millis(200));
-    }
-    let result_changed = poll_markers(s, tx, &data);
-    result_changed || cooldown_changed
+    poll_markers(s, tx, &data)
 }
 
 fn poll_markers(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
@@ -881,10 +823,6 @@ fn warp_auto_allowed() -> bool {
 /// a failing reset never restart-loops; after a verified success the next automatic reset waits
 /// out a short success gap. Returns whether the UI changed.
 fn auto_poll(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
-    let Some(hold) = crate::free_limit::hold_reset(s) else { return false };
-    if !crate::free_limit::active(s) || !matches!(*s.route, Route::Session { .. }) {
-        return false;
-    }
     let now = *s.now_ms;
     {
         let slot = s.kernel.slots.get_mut(&USAGE_RESET);
@@ -894,34 +832,34 @@ fn auto_poll(s: &mut App, tx: &mut Tx, data: &Path) -> bool {
         }
         slot.auto_checked_at = now;
     }
+    let path = data.join(AUTO_FILE);
+    let hold = crate::free_limit::hold_reset(s);
+    let next_hold = if hold.is_some() { AutoHoldMemory::Present } else { AutoHoldMemory::Absent };
+    let prev_hold = s.kernel.slots.get(&USAGE_RESET).auto_hold;
+    if next_hold != prev_hold {
+        s.kernel.slots.get_mut(&USAGE_RESET).auto_hold = next_hold;
+        if next_hold == AutoHoldMemory::Absent {
+            end_auto_episode(&path);
+        }
+    }
+    if hold.is_none() || !crate::free_limit::active(s) || !matches!(*s.route, Route::Session { .. }) {
+        return false;
+    }
     if !auto_backend_ok() {
         return false;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // The registration cooldown only gates Cloudflare WARP rotations.
-        if crate::wazi_router::load_prefs().backend == crate::wazi_router::Backend::Warp {
-            let now_ms = crate::rotation_guard::now_ms();
-            if let Some(cd) = crate::rotation_guard::active(now_ms) {
-                let wait = (cd.until - now_ms).clamp(250, 30_000) as u64;
-                tx.wake_after(Duration::from_millis(wait));
-                return false;
-            }
-        }
-    }
-    let path = data.join(AUTO_FILE);
-    let key = hold_key(Some(hold));
     let mut auto = read_auto(&path);
-    if auto.hold != key {
+    if !auto.in_hold {
         auto.failures = 0;
         auto.last_attempt_at = 0;
-        auto.hold = key;
+        auto.in_hold = true;
+        write_auto(&path, &auto);
     }
     if auto.failures >= AUTO_MAX_FAILURES {
         return false;
     }
     let wait_until = if auto.failures > 0 {
-        auto.last_attempt_at.saturating_add(auto_retry_ms(auto.failures))
+        auto.last_attempt_at.saturating_add(AUTO_FAILED_COOLDOWN_MS)
     } else if auto.last_ok_at > 0 {
         auto.last_ok_at.saturating_add(AUTO_SUCCESS_GAP_MS)
     } else {

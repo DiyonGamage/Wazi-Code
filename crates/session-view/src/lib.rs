@@ -21,6 +21,7 @@ pub mod copied;
 pub mod diagram;
 pub mod disclosure;
 pub mod experiments;
+mod failure;
 pub mod dock;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fixture;

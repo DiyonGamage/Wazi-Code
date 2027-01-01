@@ -1,3 +1,4 @@
+pub mod auto_recovery;
 pub mod composer;
 pub mod events;
 pub mod inbox;

@@ -49,6 +49,17 @@ pub(crate) struct RotationResult {
     pub(crate) restart_engine: bool,
 }
 
+/// Who clears the saved free-tier sign-in after a verified `Works`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purge {
+    /// Clear it here: routing is off so no restart follows, or the caller already stopped the
+    /// engine (the console Reset usage worker stops it before rotating).
+    Inline,
+    /// Leave it to the engine-restart hook, which clears it after the old engine stops and before
+    /// the fresh one starts; success flags `restart_engine`.
+    AfterStop,
+}
+
 /// How a rotation should respond to the strict probe verdict on the *current* exit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CurrentAction {
@@ -72,7 +83,7 @@ pub(crate) fn current_action(verdict: Usage, route_alive: bool) -> CurrentAction
     }
 }
 
-fn success(mode: String, summary: String, trace: Option<&Trace>) -> RotationResult {
+fn success(mode: String, summary: String, trace: Option<&Trace>, purge: Purge) -> RotationResult {
     RotationResult {
         ok: true,
         summary,
@@ -80,7 +91,7 @@ fn success(mode: String, summary: String, trace: Option<&Trace>) -> RotationResu
         ip: trace.map(|found| found.ip.clone()).unwrap_or_default(),
         warp: trace.map(|found| found.warp.clone()).unwrap_or_default(),
         mode,
-        restart_engine: false,
+        restart_engine: purge == Purge::AfterStop,
     }
 }
 
@@ -111,8 +122,12 @@ fn relay<'a>(step: &'a mut dyn FnMut(&str)) -> impl FnMut(&str) + 'a {
 }
 
 /// Clears only the saved free-tier sign-in after a verified `Works`. `rotated` distinguishes a
-/// promoted new exit from a current exit that already worked.
-fn purge_after_success(step: &mut dyn FnMut(&str), rotated: bool) {
+/// promoted new exit from a current exit that already worked. With `Purge::AfterStop` the purge
+/// is deferred to the engine-restart hook so the running engine never holds a purged identity.
+fn purge_after_success(step: &mut dyn FnMut(&str), rotated: bool, purge: Purge) {
+    if purge == Purge::AfterStop {
+        return;
+    }
     match purge_free_identity() {
         Ok(true) => step("Saved free sign-in cleared (other providers kept)."),
         Ok(false) if rotated => step("No saved free sign-in found to clear."),
@@ -128,7 +143,12 @@ fn purge_after_success(step: &mut dyn FnMut(&str), rotated: bool) {
 /// candidates in order (bounded) through short-lived gateways, skipping candidates or buckets
 /// that are cooling down or already ruled out, and promotes only a sticky candidate whose strict
 /// probe came back `Works`.
-pub(crate) fn rotate_proxy_pool(prefs: &Prefs, probe: &Path, step: &mut dyn FnMut(&str)) -> RotationResult {
+pub(crate) fn rotate_proxy_pool(
+    prefs: &Prefs,
+    probe: &Path,
+    purge: Purge,
+    step: &mut dyn FnMut(&str),
+) -> RotationResult {
     let mut working = prefs.clone();
     let pool = match working.pool() {
         Ok(pool) => pool,
@@ -184,7 +204,7 @@ pub(crate) fn rotate_proxy_pool(prefs: &Prefs, probe: &Path, step: &mut dyn FnMu
         }
     };
     let mut ledger = super::load_ledger();
-    let result = rotate_proxy_inner(&working, &pool, &active, &active_spec, probe, &mut ledger, step);
+    let result = rotate_proxy_inner(&working, &pool, &active, &active_spec, probe, purge, &mut ledger, step);
     super::save_ledger(&ledger);
     result
 }
@@ -195,6 +215,7 @@ fn rotate_proxy_inner(
     active_url: &str,
     active_spec: &ProxySpec,
     probe: &Path,
+    purge: Purge,
     ledger: &mut Ledger,
     step: &mut dyn FnMut(&str),
 ) -> RotationResult {
@@ -223,12 +244,13 @@ fn rotate_proxy_inner(
                 ledger.mark_works(bucket, now);
                 ledger.mark_candidate_ok(&active_key);
             }
-            purge_after_success(step, false);
+            purge_after_success(step, false, purge);
             let ip_note = if before_ip.is_empty() { String::new() } else { format!(" ({before_ip})") };
             return success(
                 active_mode,
                 format!("Free usage already works on the current proxy exit{ip_note}. No rotation was needed."),
                 before_trace.as_ref(),
+                purge,
             );
         }
         CurrentAction::StopNonIp => {
@@ -388,12 +410,13 @@ fn rotate_proxy_inner(
                                 "{remaining} open connection(s) are finishing on the previous exit; new requests use the new proxy exit."
                             ));
                         }
-                        purge_after_success(step, true);
+                        purge_after_success(step, true, purge);
                         let was = if last_ip.is_empty() { "unknown".to_owned() } else { last_ip.clone() };
                         outcome = Some(success(
                             proxy_mode_label_for(prefs, Some(&candidate)),
                             format!("New proxy exit {} (was {was}); free usage works on this address.", first.ip),
                             Some(&first),
+                            purge,
                         ));
                     }
                     Err(err) => {
@@ -483,7 +506,7 @@ fn rotate_proxy_inner(
 
 /// Rotates the Tor exit via the control port (`SIGNAL NEWNYM`, paced to Tor's 10-second limit)
 /// and promotes only an exit whose strict probe came back `Works`.
-pub(crate) fn rotate_tor(prefs: &Prefs, probe: &Path, step: &mut dyn FnMut(&str)) -> RotationResult {
+pub(crate) fn rotate_tor(prefs: &Prefs, probe: &Path, purge: Purge, step: &mut dyn FnMut(&str)) -> RotationResult {
     let mode = format!("Tor · 127.0.0.1:{}", prefs.tor_port);
     if !super::address_listening("127.0.0.1", prefs.tor_port) {
         let detail = format!(
@@ -507,7 +530,7 @@ pub(crate) fn rotate_tor(prefs: &Prefs, probe: &Path, step: &mut dyn FnMut(&str)
         }
     };
     let mut ledger = super::load_ledger();
-    let result = rotate_tor_inner(prefs, probe, gateway_port, control_port, &mode, &mut ledger, step);
+    let result = rotate_tor_inner(prefs, probe, gateway_port, control_port, &mode, purge, &mut ledger, step);
     super::save_ledger(&ledger);
     result
 }
@@ -518,6 +541,7 @@ fn rotate_tor_inner(
     gateway_port: u16,
     control_port: u16,
     mode: &str,
+    purge: Purge,
     ledger: &mut Ledger,
     step: &mut dyn FnMut(&str),
 ) -> RotationResult {
@@ -538,12 +562,13 @@ fn rotate_tor_inner(
             if let Some(bucket) = before_trace.as_ref().and_then(|found| bucket_key(&found.ip)) {
                 ledger.mark_works(&bucket, now_ms());
             }
-            purge_after_success(step, false);
+            purge_after_success(step, false, purge);
             let ip_note = if before.is_empty() { String::new() } else { format!(" ({before})") };
             return success(
                 mode.to_owned(),
                 format!("Free usage already works on the current Tor exit{ip_note}. No rotation was needed."),
                 before_trace.as_ref(),
+                purge,
             );
         }
         CurrentAction::StopNonIp => {
@@ -639,11 +664,12 @@ fn rotate_tor_inner(
                                 "{remaining} open connection(s) are finishing on the previous circuit; new requests use the new Tor exit."
                             ));
                         }
-                        purge_after_success(step, true);
+                        purge_after_success(step, true, purge);
                         return success(
                             mode.to_owned(),
                             format!("New Tor exit address {new_ip} (was {was}); free usage works on this address."),
                             Some(&found),
+                            purge,
                         );
                     }
                     Err(err) => {

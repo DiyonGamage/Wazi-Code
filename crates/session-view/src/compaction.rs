@@ -78,7 +78,7 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, c: &Compaction, piece: Piece, run: 
             let label = [outcome(c).to_owned(), usage(c).unwrap_or_default()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
             divider(s, p, &label, run).key("ended").transition(Transition::none())
         }
-        Piece::Error => error_card(p, error(c).unwrap_or_default()),
+        Piece::Error => error_card(p, &error(c).map(|(ty, message)| crate::failure::compaction_copy(ty, message)).unwrap_or_default()),
     }
 }
 
@@ -238,9 +238,12 @@ fn summary(c: &Compaction) -> &str {
 }
 
 /// What a failure says in its card: none for a cancel or an interruption, which the divider says.
-fn error(c: &Compaction) -> Option<&str> {
+/// The pair is classified with the same failure cascade as a turn error, so raw provider envelopes
+/// never reach the card (`crate::failure::compaction_copy`).
+fn error(c: &Compaction) -> Option<(&str, &str)> {
     let (ty, message) = c.error.as_ref().filter(|_| c.status == CompactionStatus::Failed)?;
-    (!matches!(ty.as_str(), "aborted" | "compaction.interrupted") && !message.is_empty()).then_some(message.as_str())
+    (!matches!(ty.as_str(), "aborted" | "compaction.interrupted") && !message.is_empty())
+        .then_some((ty.as_str(), message.as_str()))
 }
 
 pub fn outcome(c: &Compaction) -> &'static str {

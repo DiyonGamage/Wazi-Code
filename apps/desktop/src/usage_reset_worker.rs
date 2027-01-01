@@ -31,7 +31,7 @@ use windows_sys::Win32::System::Console::{
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-use crate::rotation_guard;
+
 use crate::usage_probe::{self, Usage};
 use crate::wazi_router::{self, Route, WarpMode};
 use wazi_egress::ledger::{bucket_key, now_ms as ledger_now_ms};
@@ -594,10 +594,11 @@ fn reset(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
     }
 }
 
-/// Converts a shared Proxy Pool / Tor rotation result into the worker's outcome. The shared
-/// rotation already cleared the saved free identity after a verified `Works`; the worker only
-/// needs to report the final message and keep routing on for the verified exit (as the WARP path
-/// does), even when routing was off before the reset.
+/// Converts a shared Proxy Pool / Tor rotation result into the worker's outcome. The worker
+/// stops the engine before rotating and asks the shared rotation for an inline purge, so the
+/// saved free identity is already cleared after a verified `Works`; it only reports the final
+/// message and keeps routing on for the verified exit (as the WARP path does), even when routing
+/// was off before the reset.
 fn rotation_outcome(con: &mut Console, result: wazi_router::RotationResult) -> ResetOutcome {
     if result.ok {
         con.ok(&result.summary);
@@ -699,17 +700,7 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         }
     }
 
-    let now = rotation_guard::now_ms();
-    if let Some(cd) = rotation_guard::active(now) {
-        let message = rotation_guard::wait_message(&cd, now);
-        wazi_router::save_ledger(&ledger);
-        con.bad(&message);
-        return ResetOutcome {
-            result: Err(message),
-            proxy_port: active_proxy_port(cli.as_deref()),
-            trusted_changed: 0,
-        };
-    }
+
 
     let cli = match cli {
         Some(cli) => cli,
@@ -900,7 +891,7 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
         if let Err(err) = wazi_router::fresh_registration(&cli) {
             failure = err;
             extra = String::new();
-            con.step("Cloudflare refused a new registration; rotation is paused.");
+            con.step("Cloudflare refused a new registration; trying the next recovery path.");
             break;
         }
         let prepared = match &route {
@@ -1022,14 +1013,14 @@ fn reset_warp(con: &mut Console, cfg: &Config, probe: &Path) -> ResetOutcome {
 /// Resets usage when routing through Tor via the shared rotation flow (new circuits through the
 /// control port, strict free-usage verification, gateway swap on success).
 fn reset_tor(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> ResetOutcome {
-    let result = wazi_router::rotate_tor(prefs, probe, &mut |line| con.step(line));
+    let result = wazi_router::rotate_tor(prefs, probe, wazi_router::Purge::Inline, &mut |line| con.step(line));
     rotation_outcome(con, result)
 }
 
 /// Resets usage when routing through a rotating Proxy Pool via the shared rotation flow
 /// (stickiness check, bucket/candidate ledger, strict free-usage verification, gateway swap).
 fn reset_proxy_pool(con: &mut Console, probe: &Path, prefs: &wazi_router::Prefs) -> ResetOutcome {
-    let result = wazi_router::rotate_proxy_pool(prefs, probe, &mut |line| con.step(line));
+    let result = wazi_router::rotate_proxy_pool(prefs, probe, wazi_router::Purge::Inline, &mut |line| con.step(line));
     rotation_outcome(con, result)
 }
 

@@ -17,6 +17,7 @@ mod cli;
 mod probe;
 mod process;
 mod pty_handoff;
+mod restart;
 mod service;
 mod shell_env;
 #[cfg(windows)]
@@ -33,7 +34,13 @@ use opencode_kit::servers::HttpBase;
 use opencode_servers::sidecar::{self as machine, ConnectMode, Effect, Event, ReplyId};
 use rune::machine::Attempt;
 
-pub(crate) use version_notice::VERSION_NOTICE;
+pub(crate) use restart::{RestartHook, RestartStatus};
+pub(crate) use version_notice::{VERSION_NOTICE, RestartError, restart_error_description};
+
+/// Current bundled-engine restart lifecycle; the Egress router gates automatic `continue` on it.
+pub(crate) fn restart_status() -> RestartStatus {
+    restart::status()
+}
 
 /// The bundled CLI used by the Reset usage flow to verify free usage on a fresh address.
 pub(crate) fn probe_binary() -> Option<PathBuf> {
@@ -59,8 +66,8 @@ struct ConnectedService {
 
 enum DispatchMeta {
     None,
-    Connected(ConnectedService),
-    RestartFailed(version_notice::RestartError),
+    Connected { service: ConnectedService, restart: Option<u64> },
+    RestartFailed { error: version_notice::RestartError, raw: String, generation: Option<u64> },
 }
 
 type WaiterReply = Result<(HttpBase, (u64, u64)), String>;
@@ -130,7 +137,7 @@ pub fn start() {
             inner.cancel.clone()
         };
         for (attempt, mode) in connects {
-            spawn_connect(attempt, mode, VersionPolicy::Standard, cancel.clone());
+            spawn_connect(attempt, mode, VersionPolicy::Standard, cancel.clone(), None);
         }
         return;
     }
@@ -160,7 +167,9 @@ pub fn disable() {
                     }
                 }
             }
-            version_notice::on_disabled()
+            let notice_changed = version_notice::on_disabled();
+            let restart_changed = restart::reset();
+            notice_changed || restart_changed
         };
         for (tx, err) in replies_err {
             tx.send(Err(err)).ok();
@@ -194,7 +203,19 @@ pub fn connection() -> Result<Server, String> {
 
 /// Restarts the bundled engine in place (see `restart_bundled`); `false` when unmanaged.
 pub fn restart_service() -> bool {
-    managed().then(|| { restart_bundled(); wake_all(); }).is_some()
+    restart_service_with(None).is_some()
+}
+
+/// Restarts the bundled engine and returns the monotonic generation of the restart, or `None`
+/// when unmanaged/disposed. `hook` runs after the old engine stops and before the fresh one
+/// starts (the Egress router purges the saved free identity there).
+pub(crate) fn restart_service_with(hook: Option<RestartHook>) -> Option<u64> {
+    if !managed() {
+        return None;
+    }
+    let generation = restart_bundled(hook)?;
+    wake_all();
+    Some(generation)
 }
 
 /// Reconnects to (or restarts) the local background service (BackgroundService.reconnect).
@@ -308,7 +329,7 @@ pub fn restart_from_toast(s: &mut crate::App, tx: &mut rune::Tx) {
         return;
     }
     if version_notice::restart_from_toast(s, tx) {
-        restart_bundled();
+        restart_bundled(None);
         wake_all();
     }
 }
@@ -333,18 +354,20 @@ fn report_retry_notice(notice: service::RetryNotice) {
 }
 
 /// Stops any adopted different-version background service and starts the bundled CLI off the UI
-/// thread, publishing the new endpoint to every window when ready.
-fn restart_bundled() {
+/// thread, publishing the new endpoint to every window when ready. Returns the restart
+/// generation, or `None` when the manager is not running or the machine did not schedule a
+/// connect.
+fn restart_bundled(hook: Option<restart::RestartHook>) -> Option<u64> {
     if !managed() {
-        return;
+        return None;
     }
     let m = manager();
     let mut replies_err: Vec<(mpsc::Sender<WaiterReply>, String)> = Vec::new();
     let mut connects: Vec<(Attempt, ConnectMode)> = Vec::new();
-    let cancel = {
+    let (cancel, request) = {
         let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if m.disposed.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         inner.active = true;
         let old = std::mem::replace(&mut inner.cancel, Arc::new(AtomicBool::new(false)));
@@ -363,15 +386,21 @@ fn restart_bundled() {
                 connects.push((attempt, mode));
             }
         }
-        inner.cancel.clone()
+        if connects.is_empty() {
+            return None;
+        }
+        (inner.cancel.clone(), restart::begin(hook))
     };
     version_notice::clear_retry_notice();
     for (tx, err) in replies_err {
         tx.send(Err(err)).ok();
     }
+    let generation = request.generation;
+    let mut pending = Some(request);
     for (attempt, mode) in connects {
-        spawn_connect(attempt, mode, VersionPolicy::RequireBundled, cancel.clone());
+        spawn_connect(attempt, mode, VersionPolicy::RequireBundled, cancel.clone(), pending.take());
     }
+    Some(generation)
 }
 
 /// Registers a window waker so background Publish events (e.g. Verify replacing an older
@@ -451,7 +480,7 @@ fn manager() -> &'static Manager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unwrap_or((Attempt(1), ConnectMode::Initial));
         let cancel = mgr.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
-        spawn_connect(attempt, mode, VersionPolicy::Standard, cancel);
+        spawn_connect(attempt, mode, VersionPolicy::Standard, cancel, None);
     });
     mgr
 }
@@ -522,14 +551,23 @@ fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
         }
         let mut notice_gen = None;
         let observed = match meta {
-            DispatchMeta::Connected(connected) => {
-                if inner.state.data() == Some(&connected.http) {
-                    connected.adopted.map(|adopted| (adopted, connected.bundled_version))
+            DispatchMeta::Connected { service, restart } => {
+                if published_now && restart::publish(restart) {
+                    should_wake = true;
+                }
+                if inner.state.data() == Some(&service.http) {
+                    service.adopted.map(|adopted| (adopted, service.bundled_version))
                 } else {
                     None
                 }
             }
-            DispatchMeta::RestartFailed(error) => {
+            DispatchMeta::RestartFailed { error, raw, generation } => {
+                if restart::fail(generation, error.clone()) {
+                    should_wake = true;
+                }
+                if !raw.is_empty() {
+                    eprintln!("opencode-rune: local background service restart failed: {raw}");
+                }
                 let (changed, service_gen) = version_notice::on_restart_failed(error);
                 if changed {
                     should_wake = true;
@@ -570,37 +608,75 @@ fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
         wake_all();
     }
     for (attempt, mode) in connects {
-        spawn_connect(attempt, mode, VersionPolicy::Standard, cancel.clone());
+        spawn_connect(attempt, mode, VersionPolicy::Standard, cancel.clone(), None);
     }
     for attempt in verifies {
         spawn_verify(attempt, cancel.clone());
     }
 }
 
-fn spawn_connect(attempt: Attempt, mode: ConnectMode, policy: VersionPolicy, cancel: Arc<AtomicBool>) {
+fn spawn_connect(
+    attempt: Attempt,
+    mode: ConnectMode,
+    policy: VersionPolicy,
+    cancel: Arc<AtomicBool>,
+    restart_req: Option<restart::RestartRequest>,
+) {
     let _ = std::thread::Builder::new().name("opencode-sidecar".into()).spawn(move || {
         let Some(m) = MANAGER.get() else { return };
+        let mut restart_req = restart_req;
+        let generation = restart_req.as_ref().map(|req| req.generation);
         // Wait for any in-flight `disable()` stop to finish before probing or spawning.
         drop(STOP_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if cancel.load(Ordering::Acquire) || m.disposed.load(Ordering::Acquire) {
             return;
         }
         // A user-triggered restart must stop a healthy same-version service too: otherwise
-        // `service::ensure` adopts it and the fresh service environment is never applied.
+        // `service::ensure` adopts it and the fresh service environment is never applied. The
+        // restart hook (for example the free-identity purge) runs under the same lock after the
+        // old engine stopped and before the fresh one starts, so no probe or launch races it.
         if policy == VersionPolicy::RequireBundled {
             let (reuse, isolated) = server_flags();
-            if !reuse && !super::local_server_disabled() {
-                let env = shell_env::service_env(isolated);
-                let file = registration_file(false, isolated, Some(&env));
+            let failure = {
                 let _guard = STOP_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if cancel.load(Ordering::Acquire) || m.disposed.load(Ordering::Acquire) {
                     return;
                 }
-                if let Some(file) = file
-                    && let Err(err) = service::stop(&file, service::PtyMode::Handoff, service::DEFAULT_TIMING)
-                {
-                    eprintln!("opencode-rune: could not stop local background service before restart: {err}");
+                let stop_failure = if !reuse && !super::local_server_disabled() {
+                    let env = shell_env::service_env(isolated);
+                    match registration_file(false, isolated, Some(&env)) {
+                        Some(file) => match service::stop(&file, service::PtyMode::Handoff, service::DEFAULT_TIMING) {
+                            Ok(()) => None,
+                            Err(err) => {
+                                eprintln!("opencode-rune: could not stop local background service before restart: {err}");
+                                Some((err, version_notice::RestartError::StopFailed))
+                            }
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                stop_failure.or_else(|| {
+                    let hook = restart_req.as_mut().and_then(|req| req.hook.take());
+                    hook.and_then(|hook| match hook() {
+                        Ok(()) => None,
+                        Err(err) => {
+                            eprintln!("opencode-rune: local background service restart hook failed: {err}");
+                            Some((err.clone(), version_notice::RestartError::Detail(err)))
+                        }
+                    })
+                })
+            };
+            if let Some((raw, error)) = failure {
+                if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
+                    dispatch_with(
+                        m,
+                        Event::ConnectFailed { attempt, error: raw.clone() },
+                        DispatchMeta::RestartFailed { error, raw, generation },
+                    );
                 }
+                return;
             }
             if cancel.load(Ordering::Acquire) || m.disposed.load(Ordering::Acquire) {
                 return;
@@ -614,21 +690,34 @@ fn spawn_connect(attempt: Attempt, mode: ConnectMode, policy: VersionPolicy, can
                 return;
             }
             let data = connected.http.clone();
-            dispatch_with(m, Event::ProbeSucceeded { attempt, data }, DispatchMeta::Connected(connected));
+            dispatch_with(
+                m,
+                Event::ProbeSucceeded { attempt, data },
+                DispatchMeta::Connected { service: connected, restart: None },
+            );
             return;
         }
         match ensure_service(mode, policy, &cancel) {
             Ok(connected) => {
                 if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
                     let data = connected.http.clone();
-                    dispatch_with(m, Event::ConnectSucceeded { attempt, data }, DispatchMeta::Connected(connected));
+                    let restart = if policy == VersionPolicy::RequireBundled { generation } else { None };
+                    dispatch_with(
+                        m,
+                        Event::ConnectSucceeded { attempt, data },
+                        DispatchMeta::Connected { service: connected, restart },
+                    );
                 }
             }
             Err(error) => {
                 if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
                     eprintln!("opencode-rune: local background service failed: {error}");
                     let meta = if policy == VersionPolicy::RequireBundled {
-                        DispatchMeta::RestartFailed(version_notice::classify_restart_error(&error))
+                        DispatchMeta::RestartFailed {
+                            error: version_notice::classify_restart_error(&error),
+                            raw: error.clone(),
+                            generation,
+                        }
                     } else {
                         DispatchMeta::None
                     };
@@ -649,7 +738,11 @@ fn spawn_verify(attempt: Attempt, cancel: Arc<AtomicBool>) {
             Ok(connected) => {
                 if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
                     let data = connected.http.clone();
-                    dispatch_with(m, Event::VerifySucceeded { attempt, data }, DispatchMeta::Connected(connected));
+                    dispatch_with(
+                        m,
+                        Event::VerifySucceeded { attempt, data },
+                        DispatchMeta::Connected { service: connected, restart: None },
+                    );
                 }
             }
             Err(error) => {

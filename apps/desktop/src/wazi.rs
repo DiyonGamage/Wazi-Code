@@ -86,8 +86,12 @@ struct Shelf {
     next: Option<usize>,
     custom: Option<String>,
     warning: bool,
+    cat_color: u8, // 0=white, 1=yellow, 2=pink
 }
 static SHELF: Slot<Shelf> = Slot::new();
+
+pub(crate) fn cat_color(s: &App) -> u8 { s.kernel.slots.get(&SHELF).cat_color % 3 }
+pub(crate) fn cycle_cat_color(s: &mut App) { let c = &mut s.kernel.slots.get_mut(&SHELF).cat_color; *c = (*c + 1) % 3; }
 
 pub(crate) fn badge(s: &App) -> String {
     let shelf = s.kernel.slots.get(&SHELF);
@@ -106,13 +110,12 @@ pub(crate) fn badge(s: &App) -> String {
     }
 }
 pub(crate) fn compose(s: &mut App, mut prompt: String) -> String {
-    let jailbreak = cur_jailbreak(s);
     let shelf = s.kernel.slots.get_mut(&SHELF);
     let body = shelf
         .custom
         .as_deref()
         .unwrap_or(PROFILES[shelf.profile].body);
-    if !body.is_empty() || shelf.next.is_some() || jailbreak.is_some() {
+    if !body.is_empty() || shelf.next.is_some() {
         use std::fmt::Write;
         let bytes = prompt.len();
         let _ = writeln!(
@@ -131,17 +134,9 @@ pub(crate) fn compose(s: &mut App, mut prompt: String) -> String {
         );
         prompt.push_str(SKILLS[i].body.trim());
     }
-    if let Some(block) = jailbreak {
-        prompt.push_str(&block);
-    }
+    // Jailbreak is applied via AGENTS.md (Electron-style) by jailbreak::activate/set_enabled.
+    // Do not append jailbreak text to user messages.
     prompt
-}
-
-/// The jailbreak prompt for the model that will answer this message (the composer's picked
-/// model, or the selection when nothing is picked yet).
-fn cur_jailbreak(s: &App) -> Option<String> {
-    let model = s.picked_choice().1.unwrap_or_else(|| s.selection().model);
-    crate::jailbreak::injection(s, &model)
 }
 
 pub(crate) fn open(s: &mut App, tx: &mut Tx) {
@@ -235,21 +230,436 @@ fn ember(dark: bool) -> &'static Pixels {
     })
 }
 
+#[derive(Clone, Copy)]
+struct CatPal {
+    fur: [u8; 4],
+    fur2: [u8; 4],
+    fur3: [u8; 4],
+    belly: [u8; 4],
+    inner_ear: [u8; 4],
+    nose: [u8; 4],
+    eye: [u8; 4],
+    eye2: [u8; 4],
+    pupil: [u8; 4],
+    outline: [u8; 4],
+    whisker: [u8; 4],
+    blush: [u8; 4],
+}
+
+fn cat_pal(color: u8) -> CatPal {
+    match color % 3 {
+        0 => CatPal { // white / cream
+            fur: [248, 246, 242, 255],
+            fur2: [232, 228, 222, 255],
+            fur3: [210, 206, 200, 255],
+            belly: [255, 252, 248, 255],
+            inner_ear: [244, 198, 192, 255],
+            nose: [236, 168, 164, 255],
+            eye: [142, 186, 152, 255],
+            eye2: [186, 220, 194, 255],
+            pupil: [44, 52, 46, 255],
+            outline: [168, 162, 156, 180],
+            whisker: [190, 184, 178, 210],
+            blush: [246, 206, 202, 140],
+        },
+        1 => CatPal { // ginger yellow
+            fur: [244, 194, 104, 255],
+            fur2: [228, 162, 72, 255],
+            fur3: [196, 126, 52, 255],
+            belly: [252, 232, 184, 255],
+            inner_ear: [246, 188, 164, 255],
+            nose: [228, 138, 112, 255],
+            eye: [126, 178, 118, 255],
+            eye2: [184, 224, 176, 255],
+            pupil: [46, 44, 34, 255],
+            outline: [168, 112, 54, 170],
+            whisker: [186, 140, 96, 210],
+            blush: [246, 176, 150, 130],
+        },
+        _ => CatPal { // pink / rose
+            fur: [246, 214, 218, 255],
+            fur2: [234, 184, 194, 255],
+            fur3: [214, 150, 166, 255],
+            belly: [252, 236, 238, 255],
+            inner_ear: [248, 186, 198, 255],
+            nose: [232, 140, 158, 255],
+            eye: [156, 146, 196, 255],
+            eye2: [206, 198, 232, 255],
+            pupil: [52, 44, 58, 255],
+            outline: [186, 144, 156, 175],
+            whisker: [204, 170, 182, 210],
+            blush: [248, 176, 190, 135],
+        },
+    }
+}
+
+fn cat_put(data: &mut [u8], w: u32, h: u32, x: i32, y: i32, c: [u8; 4]) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || c[3] == 0 { return; }
+    let i = ((y as u32 * w + x as u32) * 4) as usize;
+    let a = c[3] as f32 / 255.0;
+    let inv = 1.0 - a;
+    for k in 0..3 {
+        data[i + k] = ((c[k] as f32 * a) + (data[i + k] as f32 * inv)).round() as u8;
+    }
+    data[i + 3] = (c[3] as f32 + data[i + 3] as f32 * inv).min(255.0).round() as u8;
+}
+
+fn cat_fill_ellipse(data: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, rx: f32, ry: f32, c: [u8; 4]) {
+    let x0 = (cx - rx - 1.0).floor() as i32;
+    let x1 = (cx + rx + 1.0).ceil() as i32;
+    let y0 = (cy - ry - 1.0).floor() as i32;
+    let y1 = (cy + ry + 1.0).ceil() as i32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = (x as f32 + 0.5 - cx) / rx;
+            let dy = (y as f32 + 0.5 - cy) / ry;
+            let d = dx * dx + dy * dy;
+            if d <= 1.0 {
+                let edge = ((1.0 - d) * rx.min(ry)).clamp(0.0, 1.0);
+                let mut cc = c;
+                cc[3] = (c[3] as f32 * edge).round() as u8;
+                cat_put(data, w, h, x, y, cc);
+            }
+        }
+    }
+}
+
+fn cat_line(data: &mut [u8], w: u32, h: u32, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, c: [u8; 4]) {
+    let steps = ((x1-x0).abs().max((y1-y0).abs()) * 2.0).ceil() as i32 + 1;
+    for i in 0..=steps {
+        let t = if steps == 0 { 0.0 } else { i as f32 / steps as f32 };
+        let x = x0 + (x1-x0)*t;
+        let y = y0 + (y1-y0)*t;
+        cat_fill_ellipse(data, w, h, x, y, thick, thick, c);
+    }
+}
+
+fn draw_cat_body(data: &mut [u8], w: u32, h: u32, color: u8) {
+    let p = cat_pal(color);
+
+    // body
+    cat_fill_ellipse(data, w, h, 44.0, 52.0, 20.0, 15.0, p.fur);
+    cat_fill_ellipse(data, w, h, 44.0, 58.0, 17.0, 8.0, p.fur2);
+    cat_fill_ellipse(data, w, h, 47.0, 55.0, 11.0, 10.0, p.belly);
+
+    // chest fluff
+    cat_fill_ellipse(data, w, h, 52.0, 44.0, 10.0, 9.0, p.fur);
+    cat_fill_ellipse(data, w, h, 53.0, 46.0, 8.0, 7.0, p.belly);
+
+    // front paws
+    cat_fill_ellipse(data, w, h, 54.0, 66.0, 5.5, 3.8, p.fur);
+    cat_fill_ellipse(data, w, h, 64.0, 65.0, 5.2, 3.6, p.fur2);
+    cat_fill_ellipse(data, w, h, 52.0, 67.0, 1.4, 1.0, p.inner_ear);
+    cat_fill_ellipse(data, w, h, 55.5, 67.5, 1.3, 1.0, p.inner_ear);
+    cat_fill_ellipse(data, w, h, 62.0, 66.2, 1.3, 1.0, p.inner_ear);
+    cat_fill_ellipse(data, w, h, 65.5, 66.5, 1.2, 1.0, p.inner_ear);
+
+    // back paw hint
+    cat_fill_ellipse(data, w, h, 30.0, 66.0, 5.0, 3.2, p.fur2);
+
+    // head
+    cat_fill_ellipse(data, w, h, 56.0, 31.0, 17.0, 14.5, p.fur);
+    cat_fill_ellipse(data, w, h, 48.0, 36.0, 7.0, 5.0, p.fur);
+    cat_fill_ellipse(data, w, h, 64.0, 36.0, 7.0, 5.0, p.fur);
+    cat_fill_ellipse(data, w, h, 56.0, 36.0, 10.0, 6.5, p.belly);
+
+    // ears
+    cat_line(data, w, h, 42.0, 22.0, 38.0, 8.0, 2.6, p.fur);
+    cat_line(data, w, h, 38.0, 8.0, 48.0, 16.0, 2.6, p.fur);
+    cat_fill_ellipse(data, w, h, 42.5, 16.0, 4.5, 6.0, p.fur);
+    cat_fill_ellipse(data, w, h, 42.5, 16.5, 2.8, 4.2, p.inner_ear);
+    cat_line(data, w, h, 62.0, 18.0, 70.0, 8.0, 2.6, p.fur);
+    cat_line(data, w, h, 70.0, 8.0, 72.0, 20.0, 2.6, p.fur);
+    cat_fill_ellipse(data, w, h, 67.5, 15.0, 4.5, 6.2, p.fur);
+    cat_fill_ellipse(data, w, h, 67.8, 15.8, 2.7, 4.2, p.inner_ear);
+
+    // markings
+    if color % 3 == 1 {
+        cat_line(data, w, h, 56.0, 18.0, 56.0, 23.0, 1.2, p.fur3);
+        cat_line(data, w, h, 52.0, 19.0, 51.0, 23.0, 1.0, p.fur3);
+        cat_line(data, w, h, 60.0, 19.0, 61.0, 23.0, 1.0, p.fur3);
+        cat_line(data, w, h, 34.0, 46.0, 36.0, 56.0, 1.1, p.fur3);
+        cat_line(data, w, h, 39.0, 45.0, 41.0, 58.0, 1.1, p.fur3);
+        cat_line(data, w, h, 28.0, 48.0, 30.0, 57.0, 1.0, p.fur3);
+    } else if color % 3 == 0 {
+        cat_fill_ellipse(data, w, h, 44.0, 28.0, 3.0, 2.0, [220, 218, 214, 60]);
+        cat_fill_ellipse(data, w, h, 68.0, 28.0, 3.0, 2.0, [220, 218, 214, 60]);
+    }
+
+    // eyes
+    cat_fill_ellipse(data, w, h, 50.0, 32.0, 3.6, 3.8, [252, 252, 250, 255]);
+    cat_fill_ellipse(data, w, h, 50.5, 32.2, 2.8, 3.1, p.eye);
+    cat_fill_ellipse(data, w, h, 50.8, 32.6, 1.7, 2.4, p.pupil);
+    cat_fill_ellipse(data, w, h, 49.8, 31.0, 0.9, 1.0, p.eye2);
+    cat_fill_ellipse(data, w, h, 51.6, 33.6, 0.5, 0.6, [255,255,255,220]);
+    cat_fill_ellipse(data, w, h, 63.0, 31.5, 3.5, 3.7, [252, 252, 250, 255]);
+    cat_fill_ellipse(data, w, h, 63.4, 31.8, 2.7, 3.0, p.eye);
+    cat_fill_ellipse(data, w, h, 63.7, 32.2, 1.6, 2.3, p.pupil);
+    cat_fill_ellipse(data, w, h, 62.6, 30.6, 0.9, 1.0, p.eye2);
+    cat_fill_ellipse(data, w, h, 64.4, 33.2, 0.5, 0.6, [255,255,255,220]);
+
+    // eyelids
+    cat_line(data, w, h, 46.5, 29.5, 50.0, 28.2, 0.8, p.outline);
+    cat_line(data, w, h, 50.0, 28.2, 53.5, 29.5, 0.8, p.outline);
+    cat_line(data, w, h, 59.5, 29.0, 63.0, 27.8, 0.8, p.outline);
+    cat_line(data, w, h, 63.0, 27.8, 66.5, 29.0, 0.8, p.outline);
+
+    // nose + mouth
+    cat_fill_ellipse(data, w, h, 57.0, 36.5, 1.8, 1.3, p.nose);
+    cat_line(data, w, h, 57.0, 37.8, 55.2, 39.4, 0.55, p.outline);
+    cat_line(data, w, h, 57.0, 37.8, 58.8, 39.4, 0.55, p.outline);
+
+    // whiskers
+    let wc = p.whisker;
+    cat_line(data, w, h, 52.0, 35.0, 42.0, 33.5, 0.45, wc);
+    cat_line(data, w, h, 52.0, 36.8, 41.5, 37.0, 0.45, wc);
+    cat_line(data, w, h, 52.0, 38.5, 42.5, 40.0, 0.45, wc);
+    cat_line(data, w, h, 62.0, 35.0, 73.0, 33.5, 0.45, wc);
+    cat_line(data, w, h, 62.0, 36.8, 73.5, 37.0, 0.45, wc);
+    cat_line(data, w, h, 62.0, 38.5, 72.5, 40.0, 0.45, wc);
+
+    // blush
+    cat_fill_ellipse(data, w, h, 46.5, 36.5, 2.8, 1.6, p.blush);
+    cat_fill_ellipse(data, w, h, 67.5, 36.0, 2.8, 1.6, p.blush);
+
+    // forehead highlight
+    cat_fill_ellipse(data, w, h, 54.0, 24.0, 3.5, 1.8, [255,255,255,35]);
+}
+
+fn cat_pixels(color: u8) -> &'static Pixels {
+    static CATS: [OnceLock<Pixels>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    CATS[(color % 3) as usize].get_or_init(|| {
+        const W: u32 = 96;
+        const H: u32 = 84;
+        let mut data = vec![0u8; (W * H * 4) as usize];
+        draw_cat_body(&mut data, W, H, color);
+        Pixels::from_rgba(W, H, data)
+    })
+}
+
+fn cat_tail_pixels(color: u8) -> &'static Pixels {
+    static TAILS: [OnceLock<Pixels>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    TAILS[(color % 3) as usize].get_or_init(|| {
+        // Full-size overlay so it aligns with the body; only tail pixels are drawn.
+        const W: u32 = 96;
+        const H: u32 = 84;
+        let mut data = vec![0u8; (W * H * 4) as usize];
+        let p = cat_pal(color);
+        cat_line(&mut data, W, H, 24.0, 52.0, 14.0, 44.0, 3.2, p.fur2);
+        cat_line(&mut data, W, H, 14.0, 44.0, 10.0, 36.0, 3.0, p.fur2);
+        cat_line(&mut data, W, H, 10.0, 36.0, 12.0, 28.0, 2.8, p.fur);
+        cat_line(&mut data, W, H, 12.0, 28.0, 16.0, 22.0, 2.4, p.fur);
+        cat_fill_ellipse(&mut data, W, H, 16.5, 21.5, 2.6, 2.2, p.fur);
+        if color % 3 == 1 {
+            cat_line(&mut data, W, H, 12.0, 40.0, 14.0, 35.0, 1.0, p.fur3);
+            cat_line(&mut data, W, H, 11.0, 33.0, 13.0, 28.0, 0.9, p.fur3);
+        }
+        Pixels::from_rgba(W, H, data)
+    })
+}
+
+fn cat_blink_pixels(color: u8) -> &'static Pixels {
+    static BLINKS: [OnceLock<Pixels>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    BLINKS[(color % 3) as usize].get_or_init(|| {
+        const W: u32 = 96;
+        const H: u32 = 84;
+        let mut data = vec![0u8; (W * H * 4) as usize];
+        let p = cat_pal(color);
+        cat_fill_ellipse(&mut data, W, H, 50.0, 32.0, 4.2, 3.6, p.fur);
+        cat_fill_ellipse(&mut data, W, H, 63.0, 31.5, 4.1, 3.5, p.fur);
+        cat_line(&mut data, W, H, 46.8, 32.6, 50.0, 30.6, 0.85, p.outline);
+        cat_line(&mut data, W, H, 50.0, 30.6, 53.2, 32.6, 0.85, p.outline);
+        cat_line(&mut data, W, H, 59.8, 32.1, 63.0, 30.1, 0.85, p.outline);
+        cat_line(&mut data, W, H, 63.0, 30.1, 66.2, 32.1, 0.85, p.outline);
+        Pixels::from_rgba(W, H, data)
+    })
+}
+
+fn cat_name(color: u8) -> &'static str {
+    match color % 3 { 0 => "Mochi", 1 => "Mango", _ => "Sakura" }
+}
+
+fn cat_color_label(color: u8) -> &'static str {
+    match color % 3 { 0 => "white", 1 => "yellow", _ => "pink" }
+}
+
+/// A living cat companion that perches above the composer box.
+/// Three color modes (white/yellow/pink), click to cycle. Several life-like animations.
+pub(crate) fn perched_cat(p: &Pal, reduced: bool, color: u8) -> El {
+    use rune::{Beat, Sequence};
+    let color = color % 3;
+
+    // Entry: gentle hop in from right.
+    const LAND: &[Beat] = &[
+        Beat::new(0.0).opacity(0.0).translate(30., 10.).scale(0.92),
+        Beat::new(0.28).opacity(1.0).translate(6., -6.).scale(1.01),
+        Beat::new(0.48).opacity(1.0).translate(-1., 1.).scale(0.99),
+        Beat::new(0.72).opacity(1.0).translate(0., 0.).scale(1.0),
+    ];
+    // Body: breathing / idle life.
+    const BREATHE: &[Beat] = &[
+        Beat::new(0.0).translate(0., 0.).scale(1.0),
+        Beat::new(1.6).translate(0., -1.2).scale(1.008),
+        Beat::new(3.2).translate(0., 0.).scale(1.0),
+        Beat::new(4.8).translate(0., -0.8).scale(1.005),
+        Beat::new(6.4).translate(0., 0.).scale(1.0),
+        Beat::new(7.8).translate(1.5, -1.0).rotate(0.012).scale(1.0),
+        Beat::new(8.6).translate(0., 0.).rotate(0.0).scale(1.0),
+        Beat::new(10.2).translate(0., -1.4).scale(1.008),
+        Beat::new(12.0).translate(0., 0.).scale(1.0),
+    ];
+    // Tail swish (separate layer).
+    const TAIL: &[Beat] = &[
+        Beat::new(0.0).rotate(0.0).translate(0., 0.),
+        Beat::new(0.9).rotate(0.10).translate(1.5, -1.0),
+        Beat::new(1.8).rotate(-0.06).translate(-1.0, 0.5),
+        Beat::new(2.8).rotate(0.12).translate(2.0, -1.2),
+        Beat::new(3.6).rotate(0.0).translate(0., 0.),
+        Beat::new(5.2).rotate(0.04).translate(0.5, -0.3),
+        Beat::new(6.8).rotate(0.0).translate(0., 0.),
+        Beat::new(7.6).rotate(-0.10).translate(-1.5, 0.8),
+        Beat::new(8.4).rotate(0.16).translate(2.5, -1.8),
+        Beat::new(9.4).rotate(-0.04).translate(-0.5, 0.2),
+        Beat::new(10.4).rotate(0.0).translate(0., 0.),
+        Beat::new(12.0).rotate(0.0).translate(0., 0.),
+    ];
+    // Blink overlay: mostly invisible, briefly visible.
+    const BLINK: &[Beat] = &[
+        Beat::new(0.0).opacity(0.0),
+        Beat::new(2.2).opacity(0.0),
+        Beat::new(2.28).opacity(1.0),
+        Beat::new(2.42).opacity(1.0),
+        Beat::new(2.50).opacity(0.0),
+        Beat::new(5.8).opacity(0.0),
+        Beat::new(5.88).opacity(1.0),
+        Beat::new(6.02).opacity(1.0),
+        Beat::new(6.10).opacity(0.0),
+        Beat::new(6.30).opacity(0.0),
+        Beat::new(6.38).opacity(1.0),
+        Beat::new(6.50).opacity(1.0),
+        Beat::new(6.58).opacity(0.0),
+        Beat::new(10.5).opacity(0.0),
+        Beat::new(10.58).opacity(1.0),
+        Beat::new(10.72).opacity(1.0),
+        Beat::new(10.80).opacity(0.0),
+        Beat::new(12.0).opacity(0.0),
+    ];
+    // Ear/head micro twitch.
+    const TWITCH: &[Beat] = &[
+        Beat::new(0.0).scale(1.0).translate(0., 0.),
+        Beat::new(4.0).scale(1.0).translate(0., 0.),
+        Beat::new(4.12).scale(1.012).translate(0., -0.8),
+        Beat::new(4.26).scale(1.0).translate(0., 0.),
+        Beat::new(9.0).scale(1.0).translate(0., 0.),
+        Beat::new(9.10).scale(1.01).translate(-0.5, -0.6),
+        Beat::new(9.22).scale(1.0).translate(0., 0.),
+        Beat::new(12.0).scale(1.0).translate(0., 0.),
+    ];
+
+    let cat_w = 84.0_f32;
+    let cat_h = 74.0_f32;
+    let (body_key, tail_key, blink_key, cat_key) = match color {
+        0 => ("wazi-cat-body-0", "wazi-cat-tail-0", "wazi-cat-blink-0", "wazi-cat-0"),
+        1 => ("wazi-cat-body-1", "wazi-cat-tail-1", "wazi-cat-blink-1", "wazi-cat-1"),
+        _ => ("wazi-cat-body-2", "wazi-cat-tail-2", "wazi-cat-blink-2", "wazi-cat-2"),
+    };
+
+    let mut body = el()
+        .key(body_key)
+        .size(cat_w, cat_h)
+        .pixels_fit(cat_pixels(color), SurfaceFit::Fit)
+        .inert();
+    if !reduced {
+        body = body.sequence(Sequence::new(BREATHE).repeating().fps(30.));
+    }
+
+    // Tail overlay (animated swish).
+    let mut tail = el()
+        .key(tail_key)
+        .absolute(0.0, 0.0)
+        .size(cat_w, cat_h)
+        .pixels_fit(cat_tail_pixels(color), SurfaceFit::Fit)
+        .inert();
+    if !reduced {
+        tail = tail.sequence(Sequence::new(TAIL).repeating().fps(30.));
+    }
+
+    // Blink overlay.
+    let mut blink = el()
+        .key(blink_key)
+        .absolute(0.0, 0.0)
+        .size(cat_w, cat_h)
+        .pixels_fit(cat_blink_pixels(color), SurfaceFit::Fit)
+        .inert();
+    if !reduced {
+        blink = blink.sequence(Sequence::new(BLINK).repeating().fps(30.));
+    } else {
+        blink = blink.opacity(0.0);
+    }
+
+    let mut cat = el()
+        .key(cat_key)
+        .size(cat_w, cat_h)
+        .child(tail)
+        .child(body)
+        .child(blink);
+    if !reduced {
+        cat = cat.sequence(Sequence::new(TWITCH).repeating().fps(30.));
+    }
+
+    let mut wrap = el()
+        .key("wazi-cat-wrap")
+        .size(cat_w, cat_h)
+        .child(cat);
+    if !reduced {
+        wrap = wrap.sequence(Sequence::new(LAND).release().fps(60.));
+    }
+
+    col()
+        .key("wazi-cat-perch")
+        .w_full()
+        .pr(36.0)
+        .mb(-14.0)
+        .child(
+            row()
+                .key("wazi-cat-row")
+                .w_full()
+                .justify_end()
+                .child(
+                    row()
+                        .key("wazi-cat-hit")
+                        .role("button")
+                        .label_static("Change companion cat")
+                        .help(format!("{} ? tap to change color (white / yellow / pink)", cat_name(color)))
+                        .on_press(|s: &mut App, tx: &mut Tx| {
+                            cycle_cat_color(s);
+                            tx.animated();
+                        })
+                        .child(wrap),
+                ),
+        )
+}
+
+/// Back-compat name (older code paths).
+pub(crate) fn perched_bird(p: &Pal, reduced: bool) -> El {
+    perched_cat(p, reduced, 0)
+}
+
 pub(crate) fn header(p: &Pal, width: f32, compact: bool, reduced: bool) -> El {
     use rune::{Beat, Sequence};
     const INTRO: &[Beat] = &[
-        Beat::new(0.).opacity(0.).translate(0., 12.).scale(0.96),
-        Beat::new(0.36).opacity(0.82).translate(0., 2.).scale(0.993),
-        Beat::new(0.72).opacity(1.).translate(0., 0.).scale(1.),
+        Beat::new(0.).opacity(0.).translate(0., 10.).scale(0.985),
+        Beat::new(0.42).opacity(0.92).translate(0., 1.).scale(0.998),
+        Beat::new(0.78).opacity(1.).translate(0., 0.).scale(1.),
     ];
     const TWINKLE: &[Beat] = &[
-        Beat::new(0.).opacity(0.76).scale(0.85),
-        Beat::new(0.74).opacity(1.).scale(1.13).rotate(0.14),
-        Beat::new(1.54).opacity(0.86).scale(0.95),
-        Beat::new(3.00).opacity(0.58).scale(0.72).rotate(-0.08),
-        Beat::new(4.20).opacity(0.76).scale(0.85),
+        Beat::new(0.).opacity(0.72).scale(0.86),
+        Beat::new(0.74).opacity(1.).scale(1.1).rotate(0.12),
+        Beat::new(1.54).opacity(0.84).scale(0.96),
+        Beat::new(3.00).opacity(0.56).scale(0.74).rotate(-0.06),
+        Beat::new(4.20).opacity(0.72).scale(0.86),
     ];
-    let w = ((width - 48.0).max(0.0) * 0.79).min(if compact { 410.0 } else { 620.0 });
+    let w = ((width - 56.0).max(0.0) * 0.74).min(if compact { 380.0 } else { 560.0 });
     let unit = w / 45.;
     // The i begins at column 20. Keep the spark on its own small surface.
     let mut spark = el().key("wazi-ember").size(unit * 1.8, unit * 1.8)
@@ -258,12 +668,46 @@ pub(crate) fn header(p: &Pal, width: f32, compact: bool, reduced: bool) -> El {
     if !reduced {
         spark = spark.sequence(Sequence::new(TWINKLE).repeating().fps(30.));
     }
-    let mut mark = el().key("wazi-wordmark").role("img").label("Wazi Code")
+    let mut mark = el().key("wazi-wordmark").role("img").label("Wazi Code 4")
         .size(w, unit * 7.).pixels_fit(wordmark(p.dark), SurfaceFit::Fit).child(spark);
     if !reduced {
         mark = mark.sequence(Sequence::new(INTRO).release().fps(60.));
     }
-    row().key("wazi-header").center().w_full().child(mark)
+    let version = col()
+        .key("wazi-version")
+        .ml(if compact { 10.0 } else { 16.0 })
+        .mt(if compact { 6.0 } else { 10.0 })
+        .gap(6.0)
+        .child(
+            text("v4")
+                .font(TextStyle::new(if compact { 13.0 } else { 15.0 }, 560.0).lh(if compact { 16.0 } else { 18.0 }).tracking(0.2))
+                .color(p.muted),
+        )
+        .child(
+            el()
+                .key("wazi-version-rule")
+                .w(if compact { 14.0 } else { 18.0 })
+                .h(1.0)
+                .fill(p.accent.alpha(if p.dark { 0.45 } else { 0.35 })),
+        );
+    let tag = col()
+        .key("wazi-tag")
+        .mt(if compact { 14.0 } else { 18.0 })
+        .gap(0.0)
+        .center()
+        .child(
+            text("A calm workspace for serious work.")
+                .font(TextStyle::new(if compact { 12.0 } else { 13.0 }, 430.0).lh(if compact { 18.0 } else { 20.0 }).tracking(-0.1))
+                .color(p.muted.alpha(if p.dark { 0.82 } else { 0.9 })),
+        );
+    col()
+        .key("wazi-header")
+        .center()
+        .w_full()
+        .pt(if compact { 8.0 } else { 18.0 })
+        .pb(if compact { 2.0 } else { 6.0 })
+        .child(row().center().child(mark).child(version))
+        .child(tag)
 }
 
 // Downstream UI additions can use this footer without touching the session list.
@@ -544,7 +988,7 @@ pub(crate) fn tools(s: &App, p: &Pal, width: f32, height: f32) -> El {
         .filter(|m| m.provider() == "opencode" && m.free() && !m.is_speed())
         .count();
     let label = if free > 0 {
-        format!("Free models · {free}")
+        format!("Free models ? {free}")
     } else {
         "Free models".into()
     };

@@ -10,9 +10,9 @@ use wazi_egress::ledger::{bucket_key, candidate_key, now_ms as ledger_now_ms};
 use wazi_egress::proxy::ProxySpec;
 
 use super::{
-    Backend, CurrentAction, Job, Msg, Outcome, Prefs, Report, RotationResult, current_action,
+    Backend, CurrentAction, Job, Msg, Outcome, Prefs, Purge, Report, RotationResult, current_action,
 };
-use crate::rotation_guard;
+
 use crate::usage_probe::{self, Usage};
 
 #[cfg(windows)]
@@ -326,6 +326,69 @@ pub(crate) fn sentence(text: &str) -> String {
     } else {
         format!("{trimmed}.")
     }
+}
+
+/// Turns noisy WARP/CLI output into a short, user-facing message.
+pub(crate) fn clean_warp_error(detail: &str) -> String {
+    let raw = detail.trim();
+    if raw.is_empty() {
+        return "Cloudflare WARP did not return an error message.".to_owned();
+    }
+    let lower = raw.to_ascii_lowercase();
+
+    if lower.contains("proxy port") && lower.contains("already") && lower.contains("used") {
+        // Extract the port if present.
+        let port = raw
+            .split_whitespace()
+            .find_map(|tok| {
+                let t = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+                let p = t.rsplit(':').next().unwrap_or(t);
+                p.parse::<u16>().ok().filter(|n| *n > 0)
+            })
+            .unwrap_or(40000);
+        return format!(
+            "WARP's local proxy port {port} is already in use by another tunnel. Wazi will repair WARP and retry."
+        );
+    }
+    if lower.contains("old registration") || lower.contains("still around") || lower.contains("registration missing") {
+        return "Cloudflare WARP refused the new registration because an old registration is still active. Wazi cleared it and will retry.".to_owned();
+    }
+    if lower.contains("api error: 409") || lower.contains("error code 1013") || (lower.contains("409") && lower.contains("registration")) {
+        return "Cloudflare refused a fresh WARP registration (conflict/limit). Wazi will retry with a clean registration.".to_owned();
+    }
+    if lower.contains("502") || lower.contains("bad gateway") || lower.contains("proxy refused") || lower.contains("tunnel did not answer") {
+        return "The WARP tunnel connected but did not answer through its local proxy (HTTP 502). Wazi will repair the tunnel and retry.".to_owned();
+    }
+    if lower.contains("did not reach the connected state") {
+        return "Cloudflare WARP did not finish connecting. Wazi will retry.".to_owned();
+    }
+    if lower.contains("not listening") {
+        return "WARP connected, but its local proxy did not start. Wazi will repair it and retry.".to_owned();
+    }
+
+    // Keep the most meaningful line, drop noisy timestamps/log prefixes.
+    let mut best = String::new();
+    for line in raw.lines() {
+        let l = line.trim();
+        if l.is_empty() { continue; }
+        let lower = l.to_ascii_lowercase();
+        if lower.starts_with("20") && lower.contains("warn ") { continue; }
+        if lower.starts_with("20") && lower.contains("error ") {
+            // Keep the message tail after the log level marker.
+            if let Some(pos) = l.find("error=") {
+                best = l[pos + 6..].trim().to_owned();
+                break;
+            }
+        }
+        if best.is_empty() { best = l.to_owned(); }
+        // Prefer a human-looking sentence.
+        if !l.contains("warp::") && !l.contains("API request failed status") && l.len() < 220 {
+            best = l.to_owned();
+            break;
+        }
+    }
+    if best.is_empty() { best = raw.to_owned(); }
+    sentence(&brief(&best))
 }
 
 /// Which way a probe leaves this machine: through WARP's local proxy or directly (where WARP in
@@ -890,19 +953,45 @@ pub(crate) fn connect_warp(cli: &Path) -> Result<(), String> {
 
 pub(crate) fn ensure_proxy(cli: &Path, port: u16) -> Result<(), String> {
     if !warp_registered(cli) {
-        let now = rotation_guard::now_ms();
-        if let Some(cd) = rotation_guard::active(now) {
-            return Err(format!("WARP is not registered. {}", rotation_guard::wait_message(&cd, now)));
-        }
-        let (ok, _) = warp(cli, &["registration", "new"]);
+        let (ok, out) = warp(cli, &["registration", "new"]);
         if !ok {
-            let now = rotation_guard::now_ms();
-            let cd = rotation_guard::pause(rotation_guard::REGISTRATION_REFUSED, now);
-            return Err(rotation_guard::wait_message(&cd, now));
+            let detail = out.trim();
+            let lower = detail.to_ascii_lowercase();
+            let stuck = lower.contains("old registration")
+                || lower.contains("still around")
+                || lower.contains("already registered")
+                || lower.contains("existing registration")
+                || lower.contains("registration missing")
+                || (lower.contains("409") && lower.contains("registration"));
+            let port_taken = lower.contains("proxy port") && lower.contains("already") && lower.contains("used");
+            if stuck || port_taken {
+                let _ = warp(cli, &["disconnect"]);
+                let _ = warp(cli, &["registration", "delete"]);
+                sleep_ms(500);
+                if port_taken {
+                    let _ = restart_warp_service();
+                    for _ in 0..15 {
+                        if warp_json(cli, &["settings"]).is_some() {
+                            break;
+                        }
+                        sleep_ms(800);
+                    }
+                    sleep_ms(1000);
+                }
+                let (ok2, out2) = warp(cli, &["registration", "new"]);
+                if !ok2 {
+                    let detail2 = out2.trim();
+                    if detail2.is_empty() {
+                        return Err(clean_warp_error(detail));
+                    }
+                    return Err(clean_warp_error(detail2));
+                }
+            } else {
+                return Err(clean_warp_error(detail));
+            }
         }
-        rotation_guard::clear();
     }
-    configure_proxy(cli, port)?;
+    configure_proxy_retry(cli, port)?;
     if !warp_connected(cli) {
         connect_warp(cli)?;
     }
@@ -912,28 +1001,88 @@ pub(crate) fn ensure_proxy(cli: &Path, port: u16) -> Result<(), String> {
         }
         sleep_ms(300);
     }
-    Err(format!("WARP connected, but its local proxy is not listening on 127.0.0.1:{port}."))
+    // Port/proxy didn't come up - one repair attempt before failing.
+    let _ = restart_warp_service();
+    for _ in 0..15 {
+        if warp_json(cli, &["settings"]).is_some() {
+            break;
+        }
+        sleep_ms(800);
+    }
+    sleep_ms(1000);
+    configure_proxy_retry(cli, port)?;
+    let _ = connect_warp(cli);
+    for _ in 0..20 {
+        if super::proxy_listening(port) {
+            return Ok(());
+        }
+        sleep_ms(300);
+    }
+    Err(format!("WARP connected, but its local proxy did not start on 127.0.0.1:{port}. Repair WARP and try again."))
 }
 
-/// Requests a fresh registration, which Cloudflare WARP replaces in place with a single
-/// `registration new` call (the previous registration stays if Cloudflare refuses). No request is
-/// made while the shared cooldown is active, and a refusal pauses every rotation path so
-/// Cloudflare's registration limit is never hammered.
+/// Requests a fresh registration. If Cloudflare reports the old registration is still around,
+/// delete it and retry once (this is the normal "get a new WARP identity" path).
 pub(crate) fn fresh_registration(cli: &Path) -> Result<(), String> {
-    let now = rotation_guard::now_ms();
-    if let Some(cd) = rotation_guard::active(now) {
-        return Err(rotation_guard::wait_message(&cd, now));
-    }
     let _ = warp(cli, &["disconnect"]);
-    let (ok, _) = warp(cli, &["registration", "new"]);
+    let (ok, out) = warp(cli, &["registration", "new"]);
     if ok {
-        rotation_guard::clear();
-        Ok(())
-    } else {
-        let now = rotation_guard::now_ms();
-        let cd = rotation_guard::pause(rotation_guard::REGISTRATION_REFUSED, now);
-        Err(rotation_guard::wait_message(&cd, now))
+        return Ok(());
     }
+    let detail = out.trim();
+    let lower = detail.to_ascii_lowercase();
+    let stuck = lower.contains("old registration")
+        || lower.contains("still around")
+        || lower.contains("already registered")
+        || lower.contains("existing registration")
+        || lower.contains("registration missing")
+        || (lower.contains("409") && lower.contains("registration"));
+    let port_taken = lower.contains("proxy port") && lower.contains("already") && lower.contains("used");
+
+    if stuck || port_taken {
+        let _ = warp(cli, &["disconnect"]);
+        let _ = warp(cli, &["registration", "delete"]);
+        sleep_ms(500);
+
+        // If a stale local tunnel/port is squatting, a service restart clears it.
+        if port_taken {
+            let _ = restart_warp_service();
+            // wait for daemon to come back
+            for _ in 0..15 {
+                if warp_json(cli, &["settings"]).is_some() {
+                    break;
+                }
+                sleep_ms(800);
+            }
+            sleep_ms(1000);
+        }
+
+        let (ok2, out2) = warp(cli, &["registration", "new"]);
+        if ok2 {
+            return Ok(());
+        }
+        let detail2 = out2.trim();
+        let lower2 = detail2.to_ascii_lowercase();
+        // Last resort: full service restart then one more try.
+        if !port_taken && (lower2.contains("old registration") || lower2.contains("still around") || lower2.contains("proxy port")) {
+            let _ = restart_warp_service();
+            for _ in 0..15 {
+                if warp_json(cli, &["settings"]).is_some() {
+                    break;
+                }
+                sleep_ms(800);
+            }
+            sleep_ms(1000);
+            let _ = warp(cli, &["registration", "delete"]);
+            let (ok3, _) = warp(cli, &["registration", "new"]);
+            if ok3 {
+                return Ok(());
+            }
+        }
+        return Err(clean_warp_error(if detail2.is_empty() { detail } else { detail2 }));
+    }
+
+    Err(clean_warp_error(detail))
 }
 
 /// Re-establishes WARP's local proxy and verifies a real WARP trace through it. `fallback_port`
@@ -967,9 +1116,23 @@ pub(crate) fn restore_warp_route(cli: &Path, fallback_port: u16) -> Result<u16, 
     ))
 }
 
-/// Restarts the Cloudflare WARP service (elevated where needed), waits for the daemon and then
-/// restores and verifies the local proxy route.
+/// Soft repair: reconnect and re-verify the WARP proxy route without restarting the service.
+pub(crate) fn soft_repair_warp_route(cli: &Path, fallback_port: u16) -> Result<u16, String> {
+    let _ = warp(cli, &["disconnect"]);
+    sleep_ms(900);
+    restore_warp_route(cli, fallback_port)
+        .map_err(|err| format!("WARP route could not be restored automatically: {err}"))
+}
+
+/// Restarts the Cloudflare WARP service when possible (non-elevated on Windows; no UAC), then
+/// restores and verifies the local proxy route. Falls back to a soft repair first.
 pub(crate) fn repair_warp_route(cli: &Path, fallback_port: u16) -> Result<u16, String> {
+    // 1) Soft repair first (no service restart, no admin prompt).
+    if let Ok(port) = soft_repair_warp_route(cli, fallback_port) {
+        return Ok(port);
+    }
+
+    // 2) Try service restart (non-elevated only). If not permitted, report a manual action.
     restart_warp_service()?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -1028,9 +1191,45 @@ fn restart_warp_service() -> Result<(), String> {
 
 #[cfg(windows)]
 fn restart_warp_service() -> Result<(), String> {
-    let script_path = std::env::temp_dir().join(format!("wazi-warp-repair-{}.ps1", std::process::id()));
-    let script = "$ErrorActionPreference='Stop'\r\ntry { Restart-Service -Name 'CloudflareWARP' -Force -ErrorAction Stop } catch { Write-Output $_.Exception.Message; exit 1 }\r\nStart-Sleep -Seconds 2\r\nexit 0\r\n";
-    std::fs::write(&script_path, script).map_err(|e| format!("could not write the repair script: {e}"))?;
+    // Never trigger UAC. Try a non-elevated service restart; if Windows denies it, return a clear
+    // manual action instead of looping on elevation prompts.
+    let (code, out, err) = run_full("sc.exe", &["stop", "CloudflareWARP"]);
+    let denied = |out: &str, err: &str| {
+        let t = format!("{} {}", out, err).to_ascii_lowercase();
+        t.contains("access is denied")
+            || t.contains("access denied")
+            || t.contains("elevation")
+            || t.contains("administrator")
+            || t.contains("0x5")
+    };
+    if code != Some(0) && code.is_some() {
+        // "not started" / "not stoppable" is ok; access denied is not.
+        let text = format!("{} {}", out, err).to_ascii_lowercase();
+        let not_started = text.contains("has not been started")
+            || text.contains("not started")
+            || text.contains("1062")
+            || text.contains("service has not been started");
+        if !not_started && denied(&out, &err) {
+            return Err("Cloudflare WARP needs a manual restart (administrator permission required). Restart the Cloudflare WARP app/service, then press Repair WARP again.".into());
+        }
+        // otherwise continue to try start anyway
+    }
+    sleep_ms(1200);
+    let (code2, out2, err2) = run_full("sc.exe", &["start", "CloudflareWARP"]);
+    if code2 == Some(0) {
+        sleep_ms(1500);
+        return Ok(());
+    }
+    let text2 = format!("{} {}", out2, err2).to_ascii_lowercase();
+    let already = text2.contains("already running") || text2.contains("1056");
+    if already {
+        sleep_ms(800);
+        return Ok(());
+    }
+    if denied(&out2, &err2) {
+        return Err("Cloudflare WARP needs a manual restart (administrator permission required). Restart the Cloudflare WARP app/service, then press Repair WARP again.".into());
+    }
+    // Final non-elevated attempt via PowerShell (no -Verb RunAs / no UAC).
     let powershell = std::env::var_os("SystemRoot")
         .map(|root| {
             PathBuf::from(root)
@@ -1041,13 +1240,29 @@ fn restart_warp_service() -> Result<(), String> {
         })
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("powershell.exe"));
-    let arg_line = format!(
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
-        script_path.display()
+    let (code3, out3, err3) = run_full(
+        &powershell.to_string_lossy(),
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$ErrorActionPreference='Stop'; try { Restart-Service -Name 'CloudflareWARP' -Force -ErrorAction Stop; Start-Sleep -Seconds 2; exit 0 } catch { Write-Output $_.Exception.Message; exit 1 }",
+        ],
     );
-    let result = run_elevated(&powershell, &arg_line);
-    let _ = std::fs::remove_file(&script_path);
-    result.map_err(|err| format!("restarting the CloudflareWARP service failed ({err})"))
+    if code3 == Some(0) {
+        return Ok(());
+    }
+    let detail = format!("{} {}", out3.trim(), err3.trim()).trim().to_owned();
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("access is denied") || lower.contains("access denied") || lower.contains("administrator") || lower.contains("0x5") {
+        return Err("Cloudflare WARP needs a manual restart (administrator permission required). Restart the Cloudflare WARP app/service, then press Repair WARP again.".into());
+    }
+    if detail.is_empty() {
+        return Err("Could not restart the Cloudflare WARP service automatically. Restart the Cloudflare WARP app, then press Repair WARP again.".into());
+    }
+    Err(format!("Could not restart the Cloudflare WARP service automatically: {}. Restart the Cloudflare WARP app, then press Repair WARP again.", brief(&detail)))
 }
 
 /// Waits for a confirmed WARP trace whose address differs from `before`. Returns the last route
@@ -1418,7 +1633,11 @@ fn proxy_rotate_job(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             Some(proxy_report_light(prefs)),
         );
     };
-    let result = super::rotate_proxy_pool(prefs, &probe, &mut |line| step_text(step, line));
+    // Routing on: the engine restarts right after a verified swap, so the restart hook clears
+    // the saved free identity after the old engine stopped. Routing off: no restart follows, so
+    // clear it inline here.
+    let purge = if prefs.enabled { Purge::AfterStop } else { Purge::Inline };
+    let result = super::rotate_proxy_pool(prefs, &probe, purge, &mut |line| step_text(step, line));
     if !prefs.enabled {
         // Routing is off, so nothing uses the gateway this rotation started; release it.
         super::stop_gateway();
@@ -1433,7 +1652,8 @@ fn tor_rotate_job(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             Some(tor_report_light(prefs)),
         );
     };
-    let result = super::rotate_tor(prefs, &probe, &mut |line| step_text(step, line));
+    let purge = if prefs.enabled { Purge::AfterStop } else { Purge::Inline };
+    let result = super::rotate_tor(prefs, &probe, purge, &mut |line| step_text(step, line));
     if !prefs.enabled {
         // Routing is off, so nothing uses the gateway this rotation started; release it.
         super::stop_gateway();
@@ -1473,13 +1693,6 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             Some(collect_report(Some(&cli), port)),
         );
     }
-    let now = rotation_guard::now_ms();
-    if let Some(cd) = rotation_guard::active(now) {
-        return fail_outcome(
-            rotation_guard::wait_message(&cd, now),
-            Some(collect_report(Some(&cli), port)),
-        );
-    }
     let Some(probe) = usage_probe::probe_binary() else {
         return fail_outcome(
             "The bundled OpenCode CLI was not found, so free usage could not be verified. Rotation was not attempted.",
@@ -1503,7 +1716,9 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
         };
     }
     // The engine always points at the stable local gateway; WARP rotation swaps the exit behind
-    // that gateway, so the engine keeps its environment and is not restarted.
+    // that gateway. With routing on, a verified swap restarts the engine so the fresh process
+    // loads a clean free-tier state (the saved identity is purged in the restart hook after the
+    // old engine stopped). With routing off no restart follows, so the purge happens inline.
     let gateway_port = match super::ensure_gateway(super::warp_upstream(port)) {
         Ok(gateway_port) => gateway_port,
         Err(err) => {
@@ -1530,7 +1745,7 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
     if let Some(bucket) = bucket_key(&before) {
         visited.insert(bucket);
     }
-    step_text(step, "Checking free usage on the current address…");
+    step_text(step, "Pass 1/3 - Checking the current connection and free usage...");
     let current = usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line));
     match current_action(current, route_alive) {
         CurrentAction::AlreadyWorks => {
@@ -1538,10 +1753,15 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
                 ledger.mark_works(&bucket, ledger_now_ms());
                 super::save_ledger(&ledger);
             }
-            match purge_free_identity() {
-                Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
-                Ok(false) => {}
-                Err(err) => step_text(step, format!("Note: could not clear the saved free sign-in ({err}).")),
+            let restart_engine = prefs.enabled;
+            if restart_engine {
+                step_text(step, "Saved free sign-in will be cleared when the engine restarts.");
+            } else {
+                match purge_free_identity() {
+                    Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
+                    Ok(false) => {}
+                    Err(err) => step_text(step, format!("Note: could not clear the saved free sign-in ({err}).")),
+                }
             }
             let trusted_changed = keep_or_restore_trusted(&cli, trusted, prefs.enabled);
             return Outcome {
@@ -1551,7 +1771,7 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
                     if before.is_empty() { String::new() } else { format!(" ({before})") }
                 ),
                 report: Some(collect_report(Some(&cli), port)),
-                restart_engine: false,
+                restart_engine,
                 enable_routing: false,
                 trusted_changed,
                 wireguard: None,
@@ -1595,15 +1815,15 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             if let Some(bucket) = bucket_key(&before) {
                 ledger.mark_quota(&bucket, ledger_now_ms());
             }
-            step_text(step, "This address is rate-limited for free usage; requesting a fresh registration…");
+            step_text(step, "Pass 1/3 - This address hit the free-usage limit. Getting a fresh exit...");
         }
         Usage::IpBlocked => {
             if let Some(bucket) = bucket_key(&before) {
                 ledger.mark_ip_blocked(&bucket, ledger_now_ms());
             }
-            step_text(step, "This address is blocked by an IP-reputation check; requesting a fresh registration…");
+            step_text(step, "Pass 1/3 - This address is blocked. Getting a fresh exit...");
         }
-        _ => step_text(step, "The current WARP address did not answer; requesting a fresh registration…"),
+        _ => step_text(step, "Pass 1/3 - The current address did not answer. Getting a fresh exit..."),
     }
     let mut failure = "Rotation did not produce a new address.".to_owned();
     let mut extra = String::new();
@@ -1614,33 +1834,51 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
     for attempt in 1..=3u32 {
         if attempt > 1 {
             let backoff = (4u64 << (attempt - 2)) + u64::from((attempt * 7) % 3);
-            step_text(step, format!("Attempt {attempt} of 3 — waiting {backoff}s…"));
+            step_text(step, format!("Pass {attempt}/3 - Waiting {backoff}s before the next fresh registration..."));
             sleep_ms(backoff * 1000);
         }
-        step_text(step, format!("Attempt {attempt} of 3 — requesting a fresh registration…"));
+        step_text(step, format!("Pass {attempt}/3 - Requesting a fresh WARP registration..."));
         if let Err(err) = fresh_registration(&cli) {
             failure = err;
-            extra = String::new();
-            step_text(step, "Cloudflare refused a new registration; rotation is paused.");
-            break;
+            step_text(step, format!("Registration issue: {}", clean_warp_error(&failure)));
+            extra = WARP_TUNNEL_GUIDANCE.to_owned();
+            // Don't break on a recoverable registration/tunnel issue; try next attempt after repair.
+            let _ = repair_warp_route(&cli, port);
+            continue;
         }
         if let Err(err) = configure_proxy_retry(&cli, port) {
-            failure = format!("The new WARP registration was created, but proxy settings could not be applied: {err}");
-            step_text(step, "Cloudflare WARP proxy settings could not be applied.");
-            continue;
+            let msg = clean_warp_error(&err);
+            step_text(step, format!("Proxy settings issue: {msg} Repairing..."));
+            let _ = restart_warp_service();
+            for _ in 0..15 { if warp_json(&cli, &["settings"]).is_some() { break; } sleep_ms(800); }
+            sleep_ms(1000);
+            if let Err(err2) = configure_proxy_retry(&cli, port) {
+                failure = format!("The new WARP registration was created, but proxy settings could not be applied: {}", clean_warp_error(&err2));
+                extra = WARP_TUNNEL_GUIDANCE.to_owned();
+                step_text(step, "Cloudflare WARP proxy settings could not be applied.");
+                continue;
+            }
         }
         if let Err(err) = connect_warp(&cli) {
-            failure = format!("The new WARP registration was created, but WARP could not connect: {err}");
-            step_text(step, "Cloudflare WARP could not connect with the new registration.");
-            continue;
+            let msg = clean_warp_error(&err);
+            step_text(step, format!("WARP connect issue: {msg} Repairing tunnel..."));
+            // Port-taken / stuck tunnel: repair service and retry connect once.
+            let _ = repair_warp_route(&cli, port);
+            if let Err(err2) = connect_warp(&cli) {
+                failure = format!("The new WARP registration was created, but WARP could not connect: {}", clean_warp_error(&err2));
+                extra = WARP_TUNNEL_GUIDANCE.to_owned();
+                step_text(step, "Cloudflare WARP could not connect with the new registration.");
+                continue;
+            }
         }
-        step_text(step, "Waiting for the new address…");
+        step_text(step, format!("Pass {attempt}/3 - Waiting for the new address..."));
         let found = match wait_new_address(route.clone(), &before, Duration::from_secs(30)) {
             Ok(trace) => trace,
             Err(last_route) => {
-                failure = format!("WARP connected, but a new address could not be confirmed: {last_route}");
+                failure = format!("WARP connected, but a new address could not be confirmed: {}", sentence(&last_route));
                 extra = WARP_TUNNEL_GUIDANCE.to_owned();
-                step_text(step, "The address did not change.");
+                step_text(step, "The address did not change. Repairing tunnel...");
+                let _ = repair_warp_route(&cli, port);
                 continue;
             }
         };
@@ -1652,18 +1890,36 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
             continue;
         };
         if visited.contains(&bucket) {
-            step_text(step, "WARP registered an address in a bucket that was already checked; trying again…");
+            step_text(step, format!("Pass {attempt}/3 - That address was already checked. Trying another fresh registration..."));
             continue;
         }
         if let Some(reason) = ledger.bucket_cooling_reason(&bucket, ledger_now_ms()) {
             visited.insert(bucket.clone());
-            step_text(step, format!("WARP registered bucket {bucket}, which is {reason}; trying again…"));
+            step_text(step, format!("Pass {attempt}/3 - New address is in a cooling bucket ({reason}). Trying another fresh registration..."));
             continue;
         }
         visited.insert(bucket.clone());
         probed += 1;
-        step_text(step, format!("New address {new_ip} — checking free usage…"));
-        let verdict = usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line));
+        step_text(step, format!("Pass {attempt}/3 - Verifying stable IP and free usage on {new_ip}..."));
+        let mut verdict = usage_probe::confirm_usage(&probe, route.clone(), &mut |line| step_text(step, line));
+        if matches!(verdict, Usage::Unverified) {
+            // 502 / proxy-port-taken / stuck tunnel: repair and re-check once before burning the attempt.
+            step_text(step, "Tunnel did not verify cleanly. Repairing WARP and re-checking...");
+            match repair_warp_route(&cli, port) {
+                Ok(repaired_port) => {
+                    let route2 = Route::Proxy(repaired_port);
+                    let _ = super::swap_gateway_upstream(super::warp_upstream(repaired_port));
+                    let re = wait_new_address(route2.clone(), "", Duration::from_secs(15));
+                    if let Ok(t) = re {
+                        if !t.ip.is_empty() { before = t.ip.clone(); }
+                    }
+                    verdict = usage_probe::confirm_usage(&probe, route2, &mut |line| step_text(step, line));
+                }
+                Err(err) => {
+                    step_text(step, format!("Repair did not complete: {}", clean_warp_error(&err)));
+                }
+            }
+        }
         last_verdict = Some(verdict);
         let now = ledger_now_ms();
         match verdict {
@@ -1682,19 +1938,24 @@ fn warp_rotate(prefs: &Prefs, step: &dyn Fn(Msg)) -> Outcome {
                                 ),
                             );
                         }
-                        match purge_free_identity() {
-                            Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
-                            Ok(false) => step_text(step, "No saved free sign-in found to clear."),
-                            Err(err) => step_text(
-                                step,
-                                format!("Note: could not clear the saved free sign-in ({err}). Rotation still applied."),
-                            ),
+                        let restart_engine = prefs.enabled;
+                        if restart_engine {
+                            step_text(step, "Saved free sign-in will be cleared when the engine restarts.");
+                        } else {
+                            match purge_free_identity() {
+                                Ok(true) => step_text(step, "Saved free sign-in cleared (other providers kept)."),
+                                Ok(false) => step_text(step, "No saved free sign-in found to clear."),
+                                Err(err) => step_text(
+                                    step,
+                                    format!("Note: could not clear the saved free sign-in ({err}). Rotation still applied."),
+                                ),
+                            }
                         }
                         return Outcome {
                             ok: true,
                             summary: format!("New egress address {new_ip} (was {was}); free usage works on this address."),
                             report: Some(collect_report(Some(&cli), port)),
-                            restart_engine: false,
+                            restart_engine,
                             enable_routing: false,
                             trusted_changed: trusted,
                             wireguard: None,
@@ -1808,7 +2069,8 @@ fn job_repair(prefs: Prefs, step: &dyn Fn(Msg)) -> Outcome {
         );
     };
     let trusted = unblock_trusted_warp(&cli);
-    step_text(step, "Restarting the Cloudflare WARP service…");
+    step_text(step, "Checking the Cloudflare WARP route...");
+    step_text(step, "Trying a safe reconnect (no admin prompt)...");
     match repair_warp_route(&cli, port) {
         Ok(repaired_port) => {
             let report = collect_report(Some(&cli), repaired_port);

@@ -4,7 +4,9 @@
 //! a network address can actually use free usage again before they clear a free-limit hold or
 //! the saved free-tier sign-in. The probe runs the bundled OpenCode CLI with `run --standalone`
 //! against a throwaway profile, so no saved sign-in, config or session database can influence the
-//! answer. Two clear `WC_OK` successes out of three tries are required.
+//! answer. Each call asks for a random per-call token so the prompt echo can never look like a
+//! reply, stops early on a decisive provider error, and requires two clear successes out of three
+//! tries.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -12,15 +14,19 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::process::{ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use crate::wazi_router::Route;
 
 const PROBE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
-const PROBE_PROMPT: &str = "Reply with exactly WC_OK and nothing else.";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+const PROBE_OUTPUT_CAP: usize = 32_768;
+/// A probe that "works" but takes too long is usually a throttled/bad exit. Reject it so
+/// auto-rotation doesn't promote a slow route (speed drops to ~30-50 tok/s). Matches v4 Electron.
+const SLOW_PROBE_MS: u64 = 12_000;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -140,16 +146,137 @@ pub(crate) fn confirm_usage(probe: &Path, route: Route, on_step: &mut dyn FnMut(
     verdict(works, quota, ip, non_ip)
 }
 
-fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
-    pipe.map(|mut pipe| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
-        rx
+/// A random per-call answer token. The prompt names it, so the echoed prompt can never be
+/// mistaken for an actual model reply. Uses only std so the probe stays dependency-free.
+fn probe_token() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ ((u64::from(std::process::id())) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    format!("WC_{:012x}", x & 0xFFFF_FFFF_FFFF)
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(current) = chars.next() {
+        if current == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(current);
+    }
+    out
+}
+
+/// Exact output-line match: the prompt echo contains the token plus surrounding words, so it
+/// never satisfies this.
+fn has_probe_token(text: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    text.split(['\n', '\r']).any(|raw| {
+        strip_ansi(raw)
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '*' | '.' | ' '))
+            == token
     })
+}
+
+fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>, tx: Sender<Vec<u8>>) {
+    if let Some(mut pipe) = pipe {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn push_output(text: &mut String, chunk: &[u8]) {
+    text.push_str(&String::from_utf8_lossy(chunk));
+    if text.len() > PROBE_OUTPUT_CAP {
+        let mut cut = text.len() - PROBE_OUTPUT_CAP;
+        while cut < text.len() && !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text.drain(..cut);
+    }
+}
+
+fn kill_probe_tree(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut killer = Command::new("taskkill");
+        killer
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = killer.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+const CONTENT_FILTER_MARKERS: &[&str] = &[
+    "provider.content-filter",
+    "contentpolicy",
+    "content filter",
+    "content-filter",
+    "content_filter",
+    "content policy",
+    "blocked by content",
+    "blocked by safety",
+    "safety filter",
+    "safety policy",
+    "moderation",
+];
+
+fn is_content_filter(lower: &str) -> bool {
+    CONTENT_FILTER_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// First decisive signal in provider output. Content-filter and safety blocks are never quota,
+/// rate-limit, or rotation signals, so they short-circuit to `Unverified` before any other check.
+fn early_verdict(text: &str) -> Option<Usage> {
+    let lower = text.to_lowercase();
+    if is_content_filter(&lower) {
+        return Some(Usage::Unverified);
+    }
+    if is_quota_limited(&lower) {
+        return Some(Usage::QuotaLimited);
+    }
+    if is_non_ip_refusal(&lower) {
+        return Some(Usage::NonIpRefusal);
+    }
+    if is_ip_blocked(&lower) {
+        return Some(Usage::IpBlocked);
+    }
+    None
 }
 
 fn apply_cli_proxy_env(cmd: &mut Command, route: Route) {
@@ -178,27 +305,10 @@ fn set_cli_proxy(cmd: &mut Command, proxy: String) {
         cmd.env(key, &proxy);
     }
     cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
-    let mut parts: Vec<String> = Vec::new();
-    for key in ["NO_PROXY", "no_proxy"] {
-        if let Ok(value) = std::env::var(key) {
-            for piece in value.split(',') {
-                let piece = piece.trim();
-                if !piece.is_empty()
-                    && piece != "*"
-                    && !parts.iter().any(|part| part.eq_ignore_ascii_case(piece))
-                {
-                    parts.push(piece.to_owned());
-                }
-            }
-        }
-    }
-    for loopback in ["127.0.0.1", "localhost", "::1"] {
-        if !parts.iter().any(|part| part.eq_ignore_ascii_case(loopback)) {
-            parts.push(loopback.to_owned());
-        }
-    }
-    let joined = parts.join(",");
-    cmd.env("NO_PROXY", &joined).env("no_proxy", &joined);
+    // Loopback-only bypass: inherited NO_PROXY entries could route provider traffic around the
+    // candidate tunnel and make a bad exit look healthy.
+    cmd.env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1");
 }
 
 /// Checks whether `word` appears in lowercase `haystack` bounded by non-alphanumeric characters
@@ -302,25 +412,20 @@ fn is_ip_blocked(lower: &str) -> bool {
                 || contains_word(lower, "abuse")))
 }
 
-fn classify(status_ok: bool, text: &str) -> Usage {
-    let lower = text.to_lowercase();
-    // Order matters: `FreeTierError` may arrive with a generic 403 that also mentions an IP, and
-    // it is an eligibility refusal that rotation cannot fix. Quota exhaustion is checked first
-    // because it is the one refusal rotation is specifically meant to solve.
-    if is_quota_limited(&lower) {
-        return Usage::QuotaLimited;
+fn classify_with_token(status_ok: bool, text: &str, token: &str) -> Usage {
+    if let Some(verdict) = early_verdict(text) {
+        return verdict;
     }
-    if is_non_ip_refusal(&lower) {
-        return Usage::NonIpRefusal;
-    }
-    if is_ip_blocked(&lower) {
-        return Usage::IpBlocked;
-    }
-    if status_ok && text.contains("WC_OK") {
+    if status_ok && has_probe_token(text, token) {
         Usage::Works
     } else {
         Usage::Unverified
     }
+}
+
+#[cfg(test)]
+fn classify(status_ok: bool, text: &str) -> Usage {
+    classify_with_token(status_ok, text, "WC_OK")
 }
 
 /// A per-call throwaway profile directory, so concurrent probes (for example the Egress router's
@@ -332,8 +437,9 @@ fn probe_root() -> PathBuf {
 }
 
 /// Runs `opencode-cli run --standalone` on a throwaway profile so no saved sign-in, config or
-/// session database can influence the answer. `WC_OK` with exit code 0 means free usage works;
-/// a free-limit error means this egress address is still rate-limited.
+/// session database can influence the answer. A random per-call token with exit code 0 means
+/// free usage works; a free-limit error means this egress address is still rate-limited. Output
+/// is consumed incrementally and a decisive error aborts the probe immediately.
 fn test_usage(probe: &Path, route: Route) -> Usage {
     let root = probe_root();
     let _ = std::fs::remove_dir_all(&root);
@@ -343,8 +449,10 @@ fn test_usage(probe: &Path, route: Route) -> Usage {
             return Usage::Unverified;
         }
     }
+    let token = probe_token();
+    let prompt = format!("Reply with exactly {token} and nothing else.");
     let mut cmd = Command::new(probe);
-    cmd.args(["run", "--standalone", "--model", PROBE_MODEL, PROBE_PROMPT])
+    cmd.args(["run", "--standalone", "--model", PROBE_MODEL, &prompt])
         .current_dir(&root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -358,6 +466,7 @@ fn test_usage(probe: &Path, route: Route) -> Usage {
         "OPENCODE_CONFIG_DIR",
         "OPENCODE_CONFIG_CONTENT",
         "OPENCODE_DB",
+        "OPENCODE_API_KEY",
     ] {
         cmd.env_remove(key);
     }
@@ -369,40 +478,82 @@ fn test_usage(probe: &Path, route: Route) -> Usage {
         let _ = std::fs::remove_dir_all(&root);
         return Usage::Unverified;
     };
-    let out_reader = read_pipe::<ChildStdout>(child.stdout.take());
-    let err_reader = read_pipe::<ChildStderr>(child.stderr.take());
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let mut status = None;
-    loop {
-        match child.try_wait() {
-            Ok(Some(done)) => {
-                status = Some(done);
-                break;
+    let (tx, rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = std::sync::mpsc::channel();
+    spawn_reader::<ChildStdout>(child.stdout.take(), tx.clone());
+    spawn_reader::<ChildStderr>(child.stderr.take(), tx);
+
+    let started = Instant::now();
+    let deadline = started + PROBE_TIMEOUT;
+    let mut text = String::new();
+    let mut status_ok = false;
+    let mut exited = false;
+    let mut decided: Option<Usage> = None;
+    let mut first_ok_ms: Option<u64> = None;
+    while !exited {
+        while let Ok(bytes) = rx.try_recv() {
+            push_output(&mut text, &bytes);
+            if decided.is_none() {
+                decided = early_verdict(&text);
             }
-            Ok(None) => {}
-            Err(_) => break,
+            if first_ok_ms.is_none() && has_probe_token(&text, &token) {
+                first_ok_ms = Some(started.elapsed().as_millis() as u64);
+            }
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+        if decided.is_some() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        match child.try_wait() {
+            Ok(Some(done)) => {
+                status_ok = done.success();
+                exited = true;
+            }
+            Ok(None) => {}
+            Err(_) => exited = true,
+        }
+        if exited {
+            break;
+        }
+        if Instant::now() >= deadline {
+            push_output(
+                &mut text,
+                format!("\nUsage probe timed out after {} seconds.", PROBE_TIMEOUT.as_secs()).as_bytes(),
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
     }
-    let mut text = String::new();
-    let pipe_wait = Duration::from_millis(500);
-    if let Some(reader) = out_reader
-        && let Ok(bytes) = reader.recv_timeout(pipe_wait)
-    {
-        text.push_str(&String::from_utf8_lossy(&bytes));
+
+    if exited && decided.is_none() {
+        // Readers close the channel after the pipes drain; give them a short bounded window so a
+        // fast successful reply is not lost to process-exit scheduling.
+        let drain_until = Instant::now() + Duration::from_millis(800);
+        loop {
+            let left = drain_until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(left) {
+                Ok(bytes) => push_output(&mut text, &bytes),
+                Err(_) => break,
+            }
+        }
     }
-    text.push('\n');
-    if let Some(reader) = err_reader
-        && let Ok(bytes) = reader.recv_timeout(pipe_wait)
-    {
-        text.push_str(&String::from_utf8_lossy(&bytes));
+
+    let verdict = decided.unwrap_or_else(|| classify_with_token(status_ok, &text, &token));
+    let verdict = if verdict == Usage::Works {
+        let elapsed = first_ok_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64);
+        if elapsed > SLOW_PROBE_MS {
+            // Slow "works" = throttled/bad exit. Don't promote it.
+            Usage::Unverified
+        } else {
+            Usage::Works
+        }
+    } else {
+        verdict
+    };
+    if decided.is_some() || !exited {
+        kill_probe_tree(&mut child);
     }
-    let verdict = classify(status.is_some_and(|done| done.success()), &text);
     let _ = std::fs::remove_dir_all(&root);
     verdict
 }

@@ -349,6 +349,26 @@ pub(crate) fn panel(s: &App, p: &Pal) -> El {
                 .justify_end()
                 .center_y()
                 .gap(6.0)
+                .child(
+                    row()
+                        .key("session-free-limit-egress")
+                        .role("button")
+                        .label_static("Egress router")
+                        .h(28.0)
+                        .px(11.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(p.hover)
+                        .press(p.pressed)
+                        .focus_inset(p)
+                        .on_press(|s: &mut App, tx: &mut Tx| {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            crate::wazi_router::open_dialog(s, tx);
+                            #[cfg(target_arch = "wasm32")]
+                            let _ = (s, tx);
+                        })
+                        .child(text("Egress router").font(UI_MED).color(p.muted)),
+                )
                 .child(crate::usage_reset::button(s, p))
                 .child(connect),
         )

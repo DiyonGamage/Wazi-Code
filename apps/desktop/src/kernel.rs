@@ -264,6 +264,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::jailbreak::JailbreakFeature);
     #[cfg(not(target_arch = "wasm32"))]
     b.with_feature(&crate::usage_reset::UsageResetFeature);
+    b.with_feature(&crate::session::auto_recovery::AutoRecoveryFeature);
     #[cfg(not(target_arch = "wasm32"))]
     b.with_feature(&crate::wazi_router::EgressFeature);
     b.with_feature(&crate::background_notice::BackgroundNoticeFeature);
