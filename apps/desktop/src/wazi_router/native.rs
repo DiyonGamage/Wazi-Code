@@ -129,8 +129,8 @@ impl Feature<App> for EgressFeature {
                         out.extend(widgets::sized_modal(
                             "wazi-egress",
                             p,
-                            DialogSize::Normal,
-                            Fit::Content,
+                            DialogSize::Tall,
+                            Fit::Fixed,
                             widgets::dialog_window(cx, s.effective_zoom()),
                             panel,
                         ));
@@ -158,6 +158,7 @@ fn now_ms(s: &App) -> i64 {
 
 pub(crate) fn open(s: &mut App, tx: &mut Tx) {
     s.close_picker(false);
+    s.composer.focused = false;
     {
         let state = s.kernel.slots.get_mut(&STATE);
         state.open = true;
@@ -177,10 +178,16 @@ pub(crate) fn open(s: &mut App, tx: &mut Tx) {
 }
 
 fn close(s: &mut App, tx: &mut Tx) {
-    let state = s.kernel.slots.get_mut(&STATE);
-    state.open = false;
-    state.confirm = None;
-    tx.instant();
+    {
+        let state = s.kernel.slots.get_mut(&STATE);
+        state.open = false;
+        state.confirm = None;
+    }
+    AppOverlays::on_overlay_closed(s, ID);
+    if crate::auto_focus_composer(tx) && s.has_composer() && !s.settings_open() {
+        s.composer.focused = true;
+    }
+    tx.animated();
 }
 
 fn push_line(state: &mut RouterState, line: String) {
@@ -987,31 +994,28 @@ fn card(s: &App, p: &Pal) -> El {
         .or_else(|| state.lines.last().cloned())
         .or_else(|| if routing { Some("Route free-usage requests through a local gateway you can verify.".to_owned()) } else { Some("Automatic routing is off.".to_owned()) });
 
-    let mut card = col()
-        .key("wazi-egress-card")
+    // Header (Electron: title + description) stays fixed above the scrolling body.
+    let header = row()
         .w_full()
-        .gap(14.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
         .px(22.0)
-        .py(20.0);
+        .pt(20.0)
+        .pb(10.0)
+        .child(
+            col().gap(4.0).grow(1.0).min_w(0.0)
+                .child(text("Egress router").font(rune::TextStyle::new(22.0, 700.0).lh(28.0).tracking(-0.4)).color(p.text))
+                .child(text("Automatic routing keeps free usage alive by promoting a verified exit without restarting your chat.").font(rune::TextStyle::new(13.0, 430.0).lh(19.0)).color(p.muted).wrap()),
+        )
+        .child(
+            widgets::button("Close", ButtonVariant::Ghost)
+                .on_press(|s: &mut App, tx: &mut Tx| close(s, tx))
+                .build(&kit(p))
+                .key("wazi-egress-close"),
+        );
 
-    // Header (Electron: title + description)
-    card = card.child(
-        row()
-            .w_full()
-            .center_y()
-            .justify_between()
-            .child(
-                col().gap(4.0)
-                    .child(text("Egress router").font(rune::TextStyle::new(22.0, 700.0).lh(28.0).tracking(-0.4)).color(p.text))
-                    .child(text("Automatic routing keeps free usage alive by promoting a verified exit without restarting your chat.").font(rune::TextStyle::new(13.0, 430.0).lh(19.0)).color(p.muted).wrap()),
-            )
-            .child(
-                widgets::button("Close", ButtonVariant::Ghost)
-                    .on_press(|s: &mut App, tx: &mut Tx| close(s, tx))
-                    .build(&kit(p))
-                    .key("wazi-egress-close"),
-            ),
-    );
+    let mut body = col().w_full().gap(14.0).px(22.0).pt(4.0).pb(8.0);
 
     // Hero (Electron: dot + ROUTING ACTIVE/OFF + transport pill + IP/title + detail + gateway)
     let mut hero = col()
@@ -1045,7 +1049,7 @@ fn card(s: &App, p: &Pal) -> El {
     if routing {
         hero = hero.child(text(format!("Local gateway: {gateway}")).font(rune::TextStyle::new(11.0, 420.0).lh(15.0)).color(p.faint));
     }
-    card = card.child(hero);
+    body = body.child(hero);
 
     // Toggles (Electron: Egress routing / Auto-rotate on usage limit)
     let mut toggles = col().w_full().gap(12.0).radius(10.0).border(1.0, p.border.alpha(0.8)).px(14.0).py(12.0);
@@ -1092,7 +1096,7 @@ fn card(s: &App, p: &Pal) -> El {
             .key("wazi-egress-toggle-auto"),
     );
     toggles = toggles.child(auto_row);
-    card = card.child(toggles);
+    body = body.child(toggles);
 
     // Routing ladder (Electron: Exit ladder)
     let mut ladder = col().w_full().gap(8.0);
@@ -1124,7 +1128,7 @@ fn card(s: &App, p: &Pal) -> El {
         row_el = row_el.child(text(right).font(rune::TextStyle::new(11.0, 520.0).lh(14.0)).color(if shown_active { p.success } else { p.faint }));
         ladder = ladder.child(row_el);
     }
-    card = card.child(ladder);
+    body = body.child(ladder);
 
     // Backend selector (Rust-specific, kept functional; styled compactly)
     let mut backends = col().w_full().gap(8.0);
@@ -1169,7 +1173,7 @@ fn card(s: &App, p: &Pal) -> El {
         }
         Backend::Warp => {}
     }
-    card = card.child(backends);
+    body = body.child(backends);
 
     // Recent steps (Electron: "Recent steps")
     if !state.recent.is_empty() {
@@ -1183,7 +1187,7 @@ fn card(s: &App, p: &Pal) -> El {
             log = log.child(line);
         }
         recent = recent.child(log);
-        card = card.child(recent);
+        body = body.child(recent);
     }
 
     // Confirm / explain (Electron copy)
@@ -1240,7 +1244,7 @@ fn card(s: &App, p: &Pal) -> El {
                 );
             }
         }
-        card = card.child(explain.child(btns));
+        body = body.child(explain.child(btns));
     }
 
     // Error/info message (Electron-style)
@@ -1248,11 +1252,18 @@ fn card(s: &App, p: &Pal) -> El {
         let mut msg = col().w_full().gap(4.0).radius(10.0).border(1.0, p.danger.alpha(0.28)).fill(p.danger.alpha(if p.dark { 0.10 } else { 0.08 })).px(12.0).py(10.0);
         msg = msg.child(text("Something went wrong").font(rune::TextStyle::new(12.0, 650.0).lh(16.0)).color(p.text));
         msg = msg.child(text(err).font(rune::TextStyle::new(12.0, 420.0).lh(18.0)).color(p.muted).wrap());
-        card = card.child(msg);
+        body = body.child(msg);
     }
 
     // Footer (Electron: rotations count left, Reset usage (big fix) + Rotate exit now / Get a new exit right)
-    let mut footer = row().w_full().center_y().gap(8.0);
+    let mut footer = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .px(22.0)
+        .pt(12.0)
+        .pb(18.0)
+        .border_sides([0.5, 0.0, 0.0, 0.0], p.border_muted);
     footer = footer.child(text("Automatic routing keeps the same chat alive.").font(rune::TextStyle::new(11.0, 420.0).lh(15.0)).color(p.faint));
     footer = footer.child(el().grow(1.0).min_w(0.0));
     footer = footer.child(
@@ -1278,9 +1289,20 @@ fn card(s: &App, p: &Pal) -> El {
             .build(&kit(p))
             .key("wazi-egress-rotate-now"),
     );
-    card = card.child(footer);
+    let body_scroll = opencode_ui::scroller::scroller("wazi-egress-body").build::<App>(
+        p,
+        col().w_full().grow(1.0).shrink().min_h(0.0),
+        body,
+    );
 
-    card
+    widgets::dialog_card(p, widgets::DialogKind::Form)
+        .key("wazi-egress-card")
+        .label_static("Egress router")
+        .w_full()
+        .gap(0.0)
+        .child(header)
+        .child(body_scroll)
+        .child(footer)
 }
 
 fn notice_overlay(s: &App, p: &Pal) -> Option<El> {
