@@ -678,6 +678,20 @@ mod tests {
     }
 
     #[test]
+    fn reject_all_auth_returns_502() {
+        let mock = MockSocks::start(AuthMode::RejectAll, None);
+        let bridge = SocksBridge::start("127.0.0.1", mock.port, None, None).unwrap();
+        let mut client = TcpStream::connect(bridge.local_addr()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n").unwrap();
+        let head = read_response_head(&mut client);
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        let mut body = String::new();
+        client.read_to_string(&mut body).unwrap();
+        assert!(body.contains("rejected all offered authentication methods"), "{body}");
+    }
+
+    #[test]
     fn socks_failure_maps_to_502_with_reason() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();

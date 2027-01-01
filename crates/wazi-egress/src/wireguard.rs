@@ -268,9 +268,7 @@ PersistentKeepalive = 25
 
     #[test]
     fn handles_multiple_peers_and_indented_sections() {
-        let multi = format!(
-            "[Interface]\n  PrivateKey = abc\n  Address = 10.0.0.2/32\n[Peer]\nPublicKey = p1\nAllowedIPs = 10.0.0.0/8\n[Peer]\nPublicKey = p2\nAllowedIPs = 0.0.0.0/0\n"
-        );
+        let multi = "[Interface]\n  PrivateKey = abc\n  Address = 10.0.0.2/32\n[Peer]\nPublicKey = p1\nAllowedIPs = 10.0.0.0/8\n[Peer]\nPublicKey = p2\nAllowedIPs = 0.0.0.0/0\n".to_owned();
         let summary = validate_config(Path::new("multi.conf"), &multi).unwrap();
         assert_eq!(summary.peers, 2);
         assert!(summary.default_ipv4);

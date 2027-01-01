@@ -298,12 +298,15 @@ fn touch(activity: &AtomicU64) {
     activity.store(now_ms(), Ordering::Relaxed);
 }
 
+#[allow(clippy::disallowed_methods)] // zero-dep helper crate; uses std wall clock without depending on opencode-platform/kernel
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
 }
+
+type HeadResult = Result<Option<(Vec<u8>, Vec<u8>)>, String>;
 
 /// An upstream socket, optionally wrapped in TLS (for `https://` HTTP proxies).
 enum Remote {
@@ -326,7 +329,7 @@ impl Remote {
         }
     }
 
-    fn read_head(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    fn read_head(&mut self) -> HeadResult {
         match self {
             Remote::Plain(tcp) => read_head(tcp)
                 .map_err(|err| format!("the upstream proxy connection failed while reading its reply: {err}")),
@@ -364,11 +367,14 @@ fn handle_client(
     );
     let _guard = ConnGuard { state: &state, id: conn_id };
 
+    let Some((head, rest)) = read_head(&mut client)? else { return Ok(()) };
     let Some(upstream) = upstream else {
+        // Read the request head before replying so Windows does not send TCP RST over unread
+        // request bytes and drop the 503 before the client can read it.
         let _ = write_error(&mut client, 503, "Service Unavailable", "no egress route is active");
+        let _ = client.shutdown(Shutdown::Write);
         return Ok(());
     };
-    let Some((head, rest)) = read_head(&mut client)? else { return Ok(()) };
     let head_text = String::from_utf8_lossy(&head);
     let mut lines = head_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -662,7 +668,7 @@ fn tls_flush_blocking(conn: &mut rustls::ClientConnection, tcp: &mut TcpStream) 
 fn tls_read_head(
     conn: &mut rustls::ClientConnection,
     tcp: &mut TcpStream,
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+) -> HeadResult {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     loop {
@@ -1673,7 +1679,7 @@ mod tests {
         // remaining live tunnel (or shut the gateway down) first.
         let _ = fresh.shutdown(Shutdown::Both);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while (first.records().len() < 2 || second.records().len() < 1) && Instant::now() < deadline {
+        while (first.records().len() < 2 || second.records().is_empty()) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         let first_targets: Vec<String> = first.records().into_iter().map(|record| record.target).collect();
