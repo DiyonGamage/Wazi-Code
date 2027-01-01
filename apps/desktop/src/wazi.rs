@@ -489,9 +489,10 @@ pub(crate) fn perched_cat(p: &Pal, reduced: bool, color: u8) -> El {
     use rune::{Beat, Sequence};
     let color = color % 3;
 
-    // Entry: gentle hop in from right.
+    // Entry: gentle hop in from right. Starts visible so a missed/stalled
+    // animation scheduler (observed on some Linux runs) never hides the cat.
     const LAND: &[Beat] = &[
-        Beat::new(0.0).opacity(0.0).translate(30., 10.).scale(0.92),
+        Beat::new(0.0).opacity(1.0).translate(30., 10.).scale(0.92),
         Beat::new(0.28).opacity(1.0).translate(6., -6.).scale(1.01),
         Beat::new(0.48).opacity(1.0).translate(-1., 1.).scale(0.99),
         Beat::new(0.72).opacity(1.0).translate(0., 0.).scale(1.0),

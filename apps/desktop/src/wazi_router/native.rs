@@ -658,10 +658,6 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                             }
                         } else {
                             // Live gateway/proxy swap or routing off: route is already usable. Force-continue.
-                            if outcome.restart_engine {
-                                // Purge was deferred but we are not restarting; do it inline.
-                                let _ = super::worker::purge_free_identity();
-                            }
                             auto_event = Some(auto::Event::Rotated {
                                 now_ms: now,
                                 end: auto::RotationEnd::Live { session: session.clone() },
