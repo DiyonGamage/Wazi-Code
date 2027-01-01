@@ -628,21 +628,52 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
                     finish_notice(state, &outcome, was_rotate, auto_rotate, now);
                 }
                 let now = now_ms(s);
-                let routing_on = s.kernel.slots.get(&STATE).prefs.enabled;
                 let mut auto_event = None;
                 if was_rotate && auto_rotate {
-                    if outcome.ok && routing_on {
-                        let session = match &*s.route { crate::Route::Session { id, .. } => Some(id.clone()), _ => None };
-                        let _ = crate::servers::sidecar::restart_service();
-                        let generation = match crate::servers::sidecar::restart_status() {
-                            crate::servers::sidecar::RestartStatus::Pending { generation } => generation,
-                            crate::servers::sidecar::RestartStatus::Published { generation } => generation,
-                            crate::servers::sidecar::RestartStatus::Failed { generation, .. } => generation,
-                            crate::servers::sidecar::RestartStatus::Idle => 0,
-                        };
-                        auto_event = Some(auto::Event::Rotated { now_ms: now, end: auto::RotationEnd::Restarting { generation, session } });
-                    } else if outcome.ok {
-                        auto_event = Some(auto::Event::Rotated { now_ms: now, end: auto::RotationEnd::Unmanaged });
+                    let session = match &*s.route { crate::Route::Session { id, .. } => Some(id.clone()), _ => None };
+                    if outcome.ok {
+                        if outcome.restart_engine {
+                            // Rotation deferred identity purge to restart hook. Restart the engine so the
+                            // fresh process picks up the clean identity, then force-continue the session.
+                            let hook = Some(Box::new(|| -> Result<(), String> {
+                                let _ = super::worker::purge_free_identity();
+                                Ok(())
+                            }) as crate::servers::sidecar::RestartHook);
+                            let generation = crate::servers::sidecar::restart_service_with(hook);
+                            match generation {
+                                Some(generation) => {
+                                    auto_event = Some(auto::Event::Rotated {
+                                        now_ms: now,
+                                        end: auto::RotationEnd::Restarting { generation, session: session.clone() },
+                                    });
+                                }
+                                None => {
+                                    // Restart didn't start (unmanaged/disposed). Purge inline as fallback and continue.
+                                    let _ = super::worker::purge_free_identity();
+                                    auto_event = Some(auto::Event::Rotated {
+                                        now_ms: now,
+                                        end: auto::RotationEnd::Live { session: session.clone() },
+                                    });
+                                }
+                            }
+                        } else {
+                            // Live gateway/proxy swap or routing off: route is already usable. Force-continue.
+                            if outcome.restart_engine {
+                                // Purge was deferred but we are not restarting; do it inline.
+                                let _ = super::worker::purge_free_identity();
+                            }
+                            auto_event = Some(auto::Event::Rotated {
+                                now_ms: now,
+                                end: auto::RotationEnd::Live { session: session.clone() },
+                            });
+                        }
+                        // Force-arm continue immediately as a safety net in addition to the state machine.
+                        // usage_reset::arm_continue is idempotent-ish (overwrites marker) and the poll will
+                        // only submit when continue_ready() is true (hold cleared, session ready, etc.).
+                        if let Some(id) = session.as_deref() {
+                            crate::free_limit::clear(s);
+                            crate::usage_reset::arm_continue(s, id, 1500);
+                        }
                     } else {
                         auto_event = Some(auto::Event::Rotated { now_ms: now, end: auto::RotationEnd::Failed });
                     }

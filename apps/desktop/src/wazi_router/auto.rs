@@ -96,8 +96,10 @@ pub(super) enum RotationEnd {
     Failed,
     /// The route rotated and the bundled engine restart for `generation` started.
     Restarting { generation: u64, session: Option<String> },
+    /// The route rotated live (gateway/proxy swap) and is already usable; no engine restart needed.
+    Live { session: Option<String> },
     /// The route rotated but no managed engine restart runs; it applies on the next launch.
-    Unmanaged,
+    Unmanaged { session: Option<String> },
 }
 
 #[derive(Debug)]
@@ -140,11 +142,13 @@ pub(super) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     *state = State::Restarting { failures, generation, started_ms: now_ms, session, cleared: false };
                     Effects::none()
                 }
-                RotationEnd::Unmanaged => {
-                    // No managed engine restart will run: drop the hold on the verified route and
-                    // treat the rotation like any other success.
+                RotationEnd::Live { session } | RotationEnd::Unmanaged { session } => {
+                    // Route is already live (or will be on next launch). Clear hold and force-continue.
                     *state = State::Quiet { failures: 0, until_ms: quiet_until(now_ms, now_ms) };
-                    Effects::one(Effect::ClearHold)
+                    match session {
+                        Some(id) => Effects::two(Effect::ClearHold, Effect::ArmContinue(id)),
+                        None => Effects::one(Effect::ClearHold),
+                    }
                 }
             },
             other => {
@@ -280,11 +284,46 @@ fn tick_restarting(state: &mut State, obs: &Observation) -> Effects<Effect> {
     let now = obs.now_ms;
     let timed_out = now.saturating_sub(started_ms) >= RESTART_TIMEOUT_MS;
     match &obs.restart {
-        RestartObserved::Failed(error) => restart_stalled(state, failures, now, Stall::Failed(error.clone())),
-        RestartObserved::Reset => restart_stalled(state, failures, now, Stall::Reset),
+        RestartObserved::Failed(error) => {
+            // Restart failed, but the rotated route is already live. Force-continue.
+            let mut effects = Effects::none();
+            if !cleared {
+                effects.push(Effect::ClearHold);
+            }
+            *state = State::Quiet { failures: 0, until_ms: quiet_until(now, started_ms) };
+            if let Some(id) = session {
+                effects.push(Effect::ArmContinue(id));
+            }
+            // Keep the stall effect for visibility/logging but do not block continue.
+            effects.push(Effect::RestartStalled(Stall::Failed(error.clone())));
+            effects
+        }
+        RestartObserved::Reset => {
+            // Restart tracking reset, but the rotation already succeeded and the route is live.
+            // Force-continue instead of stalling.
+            let mut effects = Effects::none();
+            if !cleared {
+                effects.push(Effect::ClearHold);
+            }
+            *state = State::Quiet { failures: 0, until_ms: quiet_until(now, started_ms) };
+            if let Some(id) = session {
+                effects.push(Effect::ArmContinue(id));
+            }
+            effects
+        }
         RestartObserved::Pending | RestartObserved::None => {
             if timed_out {
-                restart_stalled(state, failures, now, Stall::TimedOut)
+                // Restart didn't publish in time, but route rotation already succeeded.
+                // Purge/identity was handled by restart hook if it ran; force-continue now.
+                let mut effects = Effects::none();
+                if !cleared {
+                    effects.push(Effect::ClearHold);
+                }
+                *state = State::Quiet { failures: 0, until_ms: quiet_until(now, started_ms) };
+                if let Some(id) = session {
+                    effects.push(Effect::ArmContinue(id));
+                }
+                effects
             } else {
                 *state = State::Restarting { failures, generation, started_ms, session, cleared };
                 Effects::none()
@@ -296,6 +335,9 @@ fn tick_restarting(state: &mut State, obs: &Observation) -> Effects<Effect> {
                 effects.push(Effect::ClearHold);
             }
             *state = State::Quiet { failures: 0, until_ms: quiet_until(now, started_ms) };
+            if let Some(id) = session {
+                effects.push(Effect::ArmContinue(id));
+            }
             effects
         }
         RestartObserved::Published { consumed, ready } => {
@@ -311,10 +353,9 @@ fn tick_restarting(state: &mut State, obs: &Observation) -> Effects<Effect> {
                         *state = State::Quiet { failures: 0, until_ms: quiet_until(now, now) };
                         Effects::one(Effect::ArmContinue(id))
                     } else if timed_out {
-                        // The fresh engine is up, but the chat never became ready to continue:
-                        // stop waiting without counting a route failure.
+                        // The fresh engine is up but readiness signal lagged; route is live, force-continue.
                         *state = State::Quiet { failures: 0, until_ms: quiet_until(now, started_ms) };
-                        Effects::two(Effect::DisarmContinue, Effect::ContinueStalled)
+                        Effects::one(Effect::ArmContinue(id))
                     } else {
                         *state = State::Restarting { failures, generation, started_ms, session: Some(id), cleared: true };
                         Effects::none()
