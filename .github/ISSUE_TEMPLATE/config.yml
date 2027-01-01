@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Discord community
+    url: https://discord.gg/kyRDVKEPSV
+    about: Ask questions, share builds and discuss Wazi Code with other users.
+  - name: Report a security vulnerability
+    url: https://github.com/DiyonGamage/Wazi-Code/security/advisories/new
+    about: Report security issues privately through GitHub Security Advisories.
+  - name: OpenCode engine and CLI
+    url: https://github.com/anomalyco/opencode/issues
+    about: Bugs in the upstream OpenCode engine, CLI or provider support belong upstream.

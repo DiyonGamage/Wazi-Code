@@ -1,3 +1,11 @@
-# Release workflows and their locked scripts (.github/release/) hold the
-# release credentials; changing them needs Dax. See docs/releasing.md.
-/.github/ @thdxr
+# Default owner for the Wazi Code repository.
+* @DiyonGamage
+
+# Wazi-specific layer, packaging and release configuration.
+/crates/wazi-egress/ @DiyonGamage
+/packaging/ @DiyonGamage
+/wazi/ @DiyonGamage
+/.github/ @DiyonGamage
+
+# Upstream OpenCode (Rune) release scripts and signing helpers live under
+# .github/release/ and are documented in docs/upstream/releasing.md.

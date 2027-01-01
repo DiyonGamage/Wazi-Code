@@ -1,0 +1,91 @@
+name: Bug report
+description: Something in Wazi Code is broken or behaves unexpectedly.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Search [existing issues](https://github.com/DiyonGamage/Wazi-Code/issues) first, and remove tokens, passwords or private paths from anything you paste.
+
+        Security issues should **not** be filed here — use a [private advisory](https://github.com/DiyonGamage/Wazi-Code/security/advisories/new).
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+      placeholder: When I ..., Wazi ... instead of ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click / run ...
+        3. See ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Wazi Code version
+      description: Shown in the app footer / release asset name, or the commit if built from source.
+      placeholder: "4.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows x64 (built from source)
+        - Linux x64 — AppImage
+        - Linux x64 — .deb / .rpm
+        - Linux x64 — Arch package / PKGBUILD
+        - Linux x64 — portable .tar.zst
+        - Linux other / from source
+        - Other (please describe)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Desktop UI / session view
+        - Automatic Egress
+        - DeepSeek jailbreak (JB)
+        - Session import
+        - Providers / models
+        - OpenCode engine / tools / plugins
+        - Packaging / build
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, screenshots or diagnostics
+      description: "Desktop logs: `%LOCALAPPDATA%\\wazi-code\\Logs` on Windows, `~/.local/share/wazi-code` on Linux."
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not already reported.
+          required: true
+        - label: I removed secrets, tokens and personal paths from this report.
+          required: true
