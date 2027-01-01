@@ -16,9 +16,9 @@
 #   xdg-utils             opening sign-in links in the default browser
 
 pkgname=wazi-code
-pkgver=0.9.0
+pkgver=4.0.0
 pkgrel=1
-pkgdesc='Desktop client for OpenCode with Egress IP rotation, usage reset and /jailbreak profiles'
+pkgdesc='Native Rust desktop AI coding agent with Automatic Egress, usage reset and one-click DeepSeek jailbreak'
 arch=('x86_64')
 url='https://github.com/DiyonGamage/Wazi-Code'
 license=('MIT')
@@ -43,8 +43,8 @@ provides=('wazi-code')
 conflicts=('wazi-code-bin' 'wazi-code-git')
 options=('!strip' '!debug')
 source=("wazi-code-${pkgver}.tar.zst::${url}/releases/download/v${pkgver}/Wazi-Code-${pkgver}-linux-x64.tar.zst")
-# SHA-256 of Wazi-Code-0.9.0-linux-x64.tar.zst, matching SHA256SUMS on the v0.9.0 release.
-sha256sums=('effb862eadaecaad6d15ae31253f8d5d260b220431aa2ca75705e7afce8d12f6')
+# SHA-256 of Wazi-Code-4.0.0-linux-x64.tar.zst, matching SHA256SUMS on the v4.0.0 release.
+sha256sums=('046cc921289da637a43a4f03f4fb7cc482fa969c82c42db5125ce499084b4565')
 
 package() {
   # The release tarball holds `bin/` and `share/` at its root (an XDG prefix for ~/.local, or the

@@ -7,7 +7,7 @@
 # Node.js 18+, git, clang, cmake, pkg-config, nasm, and the development packages for fontconfig,
 # xkbcommon, wayland, X11, xcb, dbus, udev and OpenSSL; packaging needs rpm, squashfs-tools, zstd,
 # binutils (readelf/strip) and curl for the pinned AppImage runtime. See README.md
-# ("Build on Linux / Arch") for the Arch and Debian/Ubuntu package lists.
+# ("Build from source") for the Arch and Debian/Ubuntu package lists.
 #
 # By default this builds `target/release-quick/opencode-desktop` and writes to
 # target/Wazi-Code-Linux:

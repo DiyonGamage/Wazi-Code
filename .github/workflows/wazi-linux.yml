@@ -9,7 +9,6 @@ on:
         default: false
   push:
     branches:
-      - wip/0.9.0
       - main
     tags:
       - 'v*'

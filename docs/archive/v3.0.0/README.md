@@ -31,7 +31,7 @@ Bun baseline runtime.
 ```bash
 unzip Wazi-Code-3.0.0-source.zip
 cd Wazi-Code-3.0.0-source
-patch -p1 < /path/to/patches/v3.0.0-linux-cli-createRequire.patch
+patch -p1 < /path/to/docs/archive/v3.0.0/v3.0.0-linux-cli-createRequire.patch
 # then build the CLI for linux-x64-baseline with OPENCODE_CHANNEL=prod OPENCODE_VERSION=3.0.0
 ```
 

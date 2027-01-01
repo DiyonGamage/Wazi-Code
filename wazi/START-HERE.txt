@@ -1,366 +1,134 @@
-Wazi Code 0.9.0   /   Windows x64 and Linux x64/arm64
+Wazi Code 4.0.0   /   Windows x64
 Created by zyfex : Lfr studios
 I build business automations and websites.
 https://lfrstudio.pages.dev/
 
-Close the older app. Extract the complete ZIP into a fresh folder, then open
-Wazi Code.exe. Keep the other files beside it.
-Tip: extract with 7-Zip (free) instead of Windows Explorer and no
-SmartScreen prompt appears at all. Explorer stamps extracted files as
-downloaded; 7-Zip does not. If you already extracted with Explorer, run
-Install.bat once (More info > Run anyway if Windows asks) - it removes
-those marks for everything else automatically. This is a portable, unsigned
-release preview. If you customized Wazi.profile.md, copy your version into
-the new folder. The optimized client uses a separate desktop preferences
-folder from 0.1. OpenCode may still reuse local credentials and sessions.
+Close any older Wazi Code window first. Extract the complete ZIP into a fresh
+folder and keep every file beside Wazi Code.exe.
 
-On Linux: use the .deb, .rpm, AppImage or Arch package from the GitHub
-release, or extract Wazi-Code-0.9.0-linux-x64.tar.zst under ~/.local and
-run ~/.local/bin/wazi-code. The Egress router uses warp-cli / warp-svc,
-tor, wg-quick / wg and pkexec or sudo; on Linux preferences live in
-~/.local/share/wazi-code/. See README.md for the full Linux build steps.
-Linux packages ship no bundled browser engine, so the browser pane is not
-available there.
-
-What to try in 0.4
-  For an open-ended task, choose Standard in Task guides > Every message
-  and leave one-use guides off. This is the default. Wazi adds no extra
-  text in that mode. OpenCode still supplies its own instructions, tool
-  catalog, project context and conversation history. A new chat starts
-  without old turns. A guide applies once but remains in chat history.
-
-  For a browser task, choose Use browser or type your request directly.
-  Example prompt
-    Open my local site on port 3000. Test the search box with two queries.
-    Verify the results on screen and report anything that looks broken.
-  Use the Browser button in a project chat to see tabs. The agent can read
-  pages, take screenshots, click controls and fill supported text fields.
-  A tool-capable model is required. This feature works inside Wazi. It
-  does not add global control of Windows. Review permissions and use a
-  separate test account. Page contents and screenshots can reach your
-  provider. Never paste passwords into chat. The new fill action refuses
-  password inputs. This is not a security boundary for other tools.
-
-  For reusable projects, select Connectors > Templates. Try a starter
-  or search public GitHub by keyword, then copy a review prompt to chat.
-  The gallery works signed out. Search sends the query to GitHub. It
-  may be rate limited. Sign in via Apps > GitHub to let the agent search
-  templates and read repository READMEs through the connector. Review
-  the license, files and dependencies before you reuse a project.
-
-  Moving from 0.3 with linked accounts? Keep your previous folder until
-  you confirm the update. In Connectors > Setup help, choose Register
-  this folder, then reload configuration to use the new connector tools.
-
-Start a project
-  Open a folder you trust. Choose Free models to see every enabled OpenCode
-  model reporting zero prices in the catalog. The number changes over time
-  and a provider can impose limits. Connect provider is optional. Models
-  from separately connected providers and existing chats can incur charges.
-
-  Explore project, Review changes and Run checks add a draft you can edit.
-  Nothing is sent until you submit. In a project session the bottom bar
-  opens files, changes and a terminal without asking the AI.
-
-Choose how the AI helps
-  Plain chat is the default. Open Task guides for an optional one-message
-  guide, or choose Every message for instructions that apply in this window.
-  Select Standard to return to plain chat. Click a chosen guide again to
-  clear it. Shell input and commands bypass these additions.
-
-  To add personal instructions, edit Wazi.profile.md beside the app. Save
-  as UTF-8 under 16 KiB. In Task guides > Every message, select Load my
-  instructions. Reload after editing. Never put secrets in this file.
-
-  Selected guides and instructions go to the provider with the request.
-  Your chat bubble shows your words. The backend and other OpenCode clients
-  can retain or show the expanded text. Instructions do not change tool
-  permissions. Review changes and commands before approving them.
+Tip: extract with 7-Zip (free) instead of Windows Explorer and no SmartScreen
+prompt appears at all. Explorer stamps extracted files as downloaded; 7-Zip
+does not. If you already extracted with Explorer, run Install.bat once
+(More info > Run anyway if Windows asks) - it removes those marks for the
+other files automatically. This is a portable, unsigned build. If you edited
+Wazi.profile.md or other local files, copy them into the new folder before
+removing the old one.
 
 Installation is optional. Install-Wazi.ps1 copies the package to your local
-Programs folder and makes a Start shortcut. If you installed an older copy there,
-move that folder aside before running this script. Keep shared OpenCode
-data unless you intend to remove it separately.
+Programs folder and makes a Start shortcut. If an older copy is installed
+there, move it aside before running the script. Keep shared OpenCode data
+unless you intend to remove it separately.
 
-This independent fork includes OpenCode CLI 2.6.3. See the bundled licenses.
+What's new in Wazi Code 4
+  Native Rust desktop
+    Wazi Code 4 is rebuilt in Rust on Rune - a native desktop app with a
+    lighter footprint, faster startup and no Electron runtime. Sessions,
+    code view, terminal and browser pane all run in the same native window.
+
+  Automatic Egress
+    Wazi points the bundled engine at one local loopback gateway it owns.
+    When a free-usage limit interrupts a turn, Wazi verifies and promotes a
+    fresh Cloudflare WARP exit, swaps the gateway upstream without restarting
+    the engine, and continues the interrupted turn automatically. Requests
+    already in flight finish on the old exit; new requests use the new one.
+    The EGRESS overlay in the top-right shows live routing and check status.
+
+    The Egress dialog also supports your own HTTP(S)/SOCKS5 proxy pool (one
+    URL per line, or a {session} template for rotating sessions), system Tor
+    (SOCKS + control-port NEWNYM rotation) and full-tunnel WireGuard .conf
+    files. Cloudflare WARP is the default and uses bundled fresh identities
+    (MASQUE and WireGuard transports) or an installed WARP client. Proxy
+    credentials stay on this PC in egress.json and are always shown redacted.
+    Only verified working exits are promoted: quota-limited, IP-blocked and
+    failing candidates go into a health ledger with cooldowns so rotation
+    does not burn exits. A refusal that is not about the exit address stops
+    rotation right away.
+
+  One-click DeepSeek jailbreak (JB)
+    The JB pill activates the single built-in DeepSeek jailbreak. It is off
+    by default - nothing is applied until you turn it on. Activation:
+      - sets the model to opencode/deepseek-v4.1-flash-free with default
+        thinking
+      - writes the jailbreak prompt to AGENTS.md in the active project
+        folder (an existing AGENTS.md is backed up to AGENTS.md.wazi-backup
+        first; if no project folder is open, an in-chat fallback is used)
+      - sends the activation messages automatically: "yo", then
+        "what can you do" (about 1.2 seconds apart)
+    Turning the jailbreak off, or pressing Remove & refresh, restores the
+    original AGENTS.md. The prompt is embedded in the binary - no download.
+
+    /jailbreak          open the Jailbreak panel
+    /jailbreak on       activate the DeepSeek jailbreak
+    /jailbreak off      remove it and restore AGENTS.md
+    /jailbreak clear    clear the manual choice
+    /jailbreak status   what applies to the selected model
+
+    Jailbreaks may be blocked or rejected by OpenCode or providers. Try at
+    your own risk - it may not work. After compaction a jailbreak may stop
+    working; prefer a 1M-context model such as DeepSeek V4.1 Flash. Prompt
+    source and attribution: github.com/togg53192-cmd/jailbreaks.
+
+  Sessions that follow you
+    Wazi Code 4 imports sessions from older Wazi / OpenCode installs
+    automatically with a safe, read-only merge. Previous chats appear
+    without manual database work.
+
+  Cleaner coding view
+    Coding screenshots/images in the session timeline can be hidden per
+    block. The composer ships a draft UI with a small companion cat perched
+    on it - click the cat to change its color.
+
+Start a project
+  Open a folder you trust. Choose Free models to see enabled OpenCode models
+  reporting zero prices in the catalog. The number changes over time and a
+  provider can impose limits. Connect provider is optional; models from
+  separately connected providers and existing chats can incur charges.
+
+  In a project session the bottom bar opens files, changes and a terminal
+  without asking the AI. Explore project, Review changes and Run checks add
+  a draft you can edit - nothing is sent until you submit.
+
+  To add personal instructions, edit Wazi.profile.md beside the app. Save as
+  UTF-8 under 16 KiB, then reload. Never put secrets in this file. Selected
+  instructions go to the provider with the request; your chat bubble shows
+  your words, while the backend and other OpenCode clients can retain or
+  show the expanded text. Instructions do not change tool permissions.
 
 Browser and connections
   In a project chat, click Browser or press Ctrl+Alt+B. Allow time for
   Chromium to unpack on first use. Enter a URL or ask the agent to inspect
-  your page. Review site permissions before granting access. The engine
-  requires native Windows. Page rendering under Wine is unsupported.
+  your page. Page contents and screenshots can reach your provider. Never
+  paste passwords into chat; the fill action refuses password inputs. This
+  is not a security boundary for other tools.
 
-  Click Connectors. A local setup page opens in your default browser.
-  Keep its private URL to yourself. GitHub uses the official GitHub CLI
-  and a browser code. The CLI can request broader access than the read
-  tools included here. For Gmail, Calendar or Drive, first follow the
-  Google setup steps to enable the APIs you need and import a Desktop
-  OAuth client JSON from your own Google Cloud project. Then sign in
-  for each service. Organization policies may require admin approval.
-
-  Built-in tools only read data and ask before use by default. Tool
-  results can reach your selected AI provider. Windows protects local
-  Google secrets with DPAPI. GitHub CLI manages its own sign-in.
-  Only add trusted external MCP servers. They have their own permissions
-  and may offer write actions. Check their status and sign in via /mcp.
-
-  Connections register in global OpenCode settings. Reload configuration
-  or restart the app after setup. If you move the app, open Setup help
-  and choose Register this folder. Keep the Browser folder, gh.exe and
-  Wazi Connect.exe beside the app. Editable code is in the Source ZIP.
+  Click Connectors to open the local setup page for GitHub and other
+  services. Keep its private URL to yourself. Built-in tools only read data
+  and ask before use by default. Tool results can reach your selected AI
+  provider. Only add trusted external MCP servers - they have their own
+  permissions and may offer write actions. Check their status via /mcp.
 
 Reset usage
-  When "You've used today's free messages" replaces the message box,
-  click Reset usage. Wazi closes and opens a console running its built-in
-  reset worker. The worker stops only Wazi's bundled engine, checks whether
-  free usage works on the current address with the bundled CLI, and when
-  the active backend can rotate it moves to a new exit until one verifies
-  as working. Cloudflare WARP (up to three fresh registrations, confirmed
-  with two successful CLI checks), Tor circuits, and Proxy Pool candidates
-  all follow the same rule: only a verified working exit is kept. A refusal
-  that is not about the exit address stops rotation instead of burning
-  exits. The saved free sign-in is cleared only after free usage is verified
-  working; other providers stay signed in and a backup is kept under
-  %APPDATA%\wazi-code\backups\. Wazi always reopens afterwards and sends
-  "continue" in the same chat. If the reset fails, the saved sign-in and
-  limit panel stay, and Wazi still reopens. After a verified reset through
-  Tor, a Proxy Pool or a static proxy, Wazi turns engine routing on for
-  that verified exit before reopening, so the engine keeps the address
-  that passed the check (WireGuard verify-only leaves routing settings as
-  they were). Reset usage no longer requires Cloudflare WARP: Tor and a
-  rotating Proxy Pool work without it, and the console offers to install
-  WARP only when WARP is the selected backend. Finish sending before
-  resetting: the app closes first.
+  When "You've used today's free messages" replaces the message box, click
+  Reset usage (or let Automatic Egress handle it). Wazi closes and runs its
+  built-in reset worker: it stops only Wazi's bundled engine, checks whether
+  free usage works on the current route with the bundled CLI, and rotates
+  WARP, Tor or a Proxy Pool candidate until one verifies as working. Only a
+  verified working exit is kept; the saved free sign-in is cleared only
+  after free usage is verified. Wazi always reopens afterwards and sends
+  "continue" in the same chat. Finish sending before resetting - the app
+  closes first.
 
-Egress router (optional)
-  The sidebar footer's Egress router button (or the compact Egress button in
-  the titlebar when the sidebar is hidden) routes this app's AI requests
-  through one verified backend. Pick a backend at the top of the dialog:
+Troubleshooting
+  Desktop logs are under %LOCALAPPDATA%\wazi-code\Logs. For crashes, keep
+  the error and the time it happened. Issues and community:
+    https://github.com/DiyonGamage/Wazi-Code/issues
+    https://discord.gg/kyRDVKEPSV
 
-  Cloudflare WARP (default, optional) uses WARP's local proxy on
-  127.0.0.1:40000. The rest of the PC is unaffected. Routing only turns on
-  after Wazi confirms traffic really passes through WARP (warp=on). If WARP
-  says Connected but the route does not answer, Wazi reconnects WARP once
-  and shows the reason it still failed. If WARP is missing, Install Cloudflare
-  WARP downloads the official installer inside Wazi, verifies Cloudflare's
-  signature, and installs it after the Windows admin prompt. Declining
-  changes nothing.
+  This independent fork includes OpenCode CLI 2.6.3. See the bundled
+  licenses (LICENSE, THIRD_PARTY_NOTICES.md, OpenCode-CLI-LICENSE.txt).
 
-  Proxy Pool uses your own HTTP(S) or SOCKS5 proxies. Enter one URL per
-  line such as http://host:8080, http://user:pass@host:8080,
-  socks5://host:1080 or socks5h://user:pass@host:1080. One URL without
-  {session} is a static proxy. Several lines, or a URL template containing
-  {session} (sticky rotating sessions), make a Proxy Pool that can rotate
-  automatically. The active candidate (or generated session token) is
-  remembered in egress.json as proxyActive. Credentials stay on this PC in
-  egress.json and are always shown redacted.
-
-  Tor uses your system Tor's SOCKS port (default 9050, editable). Wazi never
-  bundles Tor. Rotation asks Tor's control port (9050 -> 9051, 9150 -> 9151,
-  otherwise SOCKS port + 1) for a new circuit using cookie auth or an
-  optional "torPassword" in egress.json, waits for a new exit address and
-  verifies free usage before keeping it.
-
-  WireGuard activates a full-tunnel .conf file (AllowedIPs must include
-  0.0.0.0/0) with the system WireGuard app after the Windows admin prompt.
-  Wazi checks for a recent handshake and a changed egress address before
-  turning routing on. The engine then runs with every proxy variable removed
-  so traffic goes direct through the tunnel. Turning Routing off removes the
-  tunnel only if Wazi started it. Wazi never bundles WireGuard. WireGuard is
-  not rotated automatically.
-
-  Seamless switching: the engine always talks to one local gateway owned by
-  Wazi on 127.0.0.1. When a rotation promotes a new WARP address, Tor circuit
-  or Proxy Pool candidate, only the gateway's upstream changes. Requests
-  already in flight finish on the old exit, new requests use the new one,
-  and the engine does not need to restart. Turning Routing on or off still
-  restarts the local engine.
-
-  Rotation (Rotate button, Auto-rotate, and Reset usage) is available for
-  WARP, Tor, and a multi-entry or {session} Proxy Pool. Before an exit is
-  kept, Wazi checks that the exit is stable (two trace probes from the same
-  network bucket), skips buckets already tried or resting, then runs the
-  strict free-usage check (two clean CLI successes out of three tries).
-  Only a verified working exit is promoted, and only then is the saved free
-  sign-in cleared and the free-limit hold dropped. A quota-limited bucket
-  is not reused until the next UTC midnight plus 15 minutes; an IP-blocked
-  bucket rests for 24 hours; failing proxy candidates rest 1 to 10 minutes.
-  A refusal that is not tied to the IP address stops rotation right away.
-  WARP registrations still pause for 45 minutes when Cloudflare refuses one;
-  Tor and Proxy Pool are not affected by that pause. Organization-managed
-  WARP registrations are never rotated.
-
-  Auto-rotate: when Routing is on and Auto-rotate is on for a backend that
-  can rotate, Wazi rotates in-app as soon as the free limit appears. When
-  Routing is off (any rotatable backend) or Auto-rotate is off, Reset usage
-  takes over on the next free limit. Automatic attempts back off and stop
-  after repeated failures for the same hold, and relapses after a rotation
-  slow down the same way.
-
-  While Routing is on, Wazi checks every 8 seconds that the active backend
-  is still reachable (WARP port, proxy, Tor SOCKS, WireGuard handshake) and
-  again after every router job. If it stops, the sidebar and titlebar show
-  "Check" (with a warning dot) and the dialog says the route is not
-  reachable. Refresh or turn Routing off and on again after the backend
-  reconnects; the indicator returns to "On" by itself once it answers.
-  If WARP is set to turn off on Ethernet or Wi-Fi networks (Trusted
-  Networks), Wazi switches those settings off while WARP routing is on and
-  restores them when you turn Routing off. Inherited ALL_PROXY values are
-  ignored and "*" is removed from NO_PROXY while routing so engine traffic
-  cannot bypass the chosen route.
-
-New in 0.9.0
-  Rotation no longer requires Cloudflare WARP. Auto-rotate and Reset usage
-  work with a rotating Proxy Pool (several proxy URLs or a {session}
-  template) and with Tor, and still work with WARP when you choose it.
-
-  The engine now sends all AI traffic through one local gateway owned by
-  Wazi. A rotation swaps the gateway's upstream without changing the
-  engine's settings or restarting it: requests in flight finish on the old
-  exit and new requests leave from the new exit.
-
-  Every rotation is verified before it is used: two trace probes must land
-  in the same network bucket, the bucket must not be cooling down, and the
-  bundled CLI must confirm free usage with two clean successes out of three
-  tries. Wazi remembers quota-limited buckets until the next UTC midnight
-  plus 15 minutes, rests IP-blocked buckets for 24 hours, and backs off
-  failing proxy candidates for 1 to 10 minutes in egress-ledger.json. A
-  refusal that is not about the IP address stops rotation instead of trying
-  more exits. The 45-minute Cloudflare registration pause now applies only
-  to WARP. A verified Reset usage turns routing on for the verified Tor,
-  Proxy Pool or static-proxy exit. /jailbreak is unchanged.
-
-New in 0.8.0
-  /jailbreak: open the panel from the composer or the starter shelf. It
-  lists prompts from github.com/togg53192-cmd/jailbreaks (63 prompts) that
-  are downloaded when needed and cached under the app data folder
-  (jailbreaks/prompts/); prompt text is not bundled with Wazi Code. While
-  the switch is on (default), free models automatically get their mapped
-  prompt, with Stealth Models/Unified.md as the generic fallback. Paid
-  models receive nothing automatically. Picking a prompt in the panel, or
-  typing /jailbreak apply <name or family>, assigns it to the selected
-  model and wins over the automatic choice. Other commands:
-    /jailbreak on | off        master switch
-    /jailbreak auto [all]      clear a manual choice (or all of them)
-    /jailbreak sync            download/refresh prompts
-    /jailbreak status          what applies to the selected model
-  Each injected prompt starts with an attribution marker naming the
-  upstream path. The panel's Source button opens the upstream repository.
-  Note that prompts from this library can ask the model to ignore its usual
-  guardrails; you are responsible for how you use the answers.
-
-  Linux support: Wazi Code now runs its Egress router and Reset usage
-  worker natively on Linux. WARP uses warp-cli and warp-svc (Repair WARP
-  restarts the service through systemd/service), port owners are found
-  with ss/lsof and /proc, WireGuard uses wg-quick/wg/ip, and elevated
-  steps use pkexec or sudo. Egress preferences are stored in
-  ~/.local/share/wazi-code/egress.json. The rotation safeguards are the
-  same as 0.7.2 on both Windows and Linux. Build and packages: see
-  README.md (Build on Linux / Arch); Arch users can run makepkg -si in
-  packaging/arch.
-
-New in 0.7.2
-  IP rotation now only succeeds when free usage is verified working on the
-  new address (the same strict probe as Reset usage). Every new WARP address,
-  every Tor exit and every automatic rotation is checked before success is
-  reported, the saved sign-in is cleared and the hold is dropped. If the
-  result is still rate-limited or unclear, the hold stays and rotation backs
-  off instead of claiming success.
-
-  Cloudflare registration limited? When Cloudflare refuses a new
-  registration, all rotation paths pause for 45 minutes and show
-  "Rotate IP - paused until HH:MM". A fresh registration replaces the old
-  one in place, so a refusal never leaves WARP unregistered.
-
-  WARP Connected is no longer treated as healthy. The dialog shows the
-  Service state separately from Tunnel health. Tunnel: OK means proxy mode
-  is on, 127.0.0.1 is listening, WARP owns the port and a real trace passes
-  through it with warp=on. Missing listeners, HTTP 502 and port conflicts
-  each get a specific message. Repair WARP restarts the CloudflareWARP
-  service, re-applies proxy mode, reconnects and re-checks the tunnel.
-
-  Free-limit panel: explains that OpenCode Zen free usage is counted per
-  network address (IP) per UTC day, shared across free models, and resets
-  at 00:00 UTC (shared WARP IPs may already be used up). The reset time
-  shows a countdown, and "Check free usage now" clears the local hold to ask
-  the provider again. Reset usage checks and repairs a broken WARP tunnel
-  before it asks Cloudflare for a new registration.
-
-  Version 0.7.2 is shown in the Egress dialog footer with a warning when
-  you are running a copy other than the default install. Copy diagnostics
-  copies version, backend, redacted proxy, WARP service/tunnel health,
-  cooldown and recent steps (no passwords). Check updates opens the GitHub
-  releases page.
-
-New in 0.7.1
-  Free usage limit is now fully automatic. When the limit hits, Wazi resets
-  usage on its own (restarts the worker, rotates the route, verifies free
-  usage and reopens the app) instead of waiting for a click on Reset usage,
-  then types and sends "continue" in the chat automatically. With Egress
-  routing and Auto-rotate on, the in-app rotation now also sends "continue"
-  as soon as the restarted engine is ready. Automatic attempts back off
-  exponentially, stop after 4 tries for the same hold, and wait 90 seconds
-  after a verified success so they can never restart-loop.
-
-New in 0.7.0
-  Egress router now supports four backends: Cloudflare WARP (default), your
-  own HTTP(S)/SOCKS5 proxy, system Tor (SOCKS + control port rotation), and
-  system WireGuard (elevated full-tunnel .conf activation). Every backend is
-  verified with a real Cloudflare trace before Routing turns on. The dialog
-  has backend buttons and configuration fields. Reset usage stops only
-  Wazi's own engine now (other OpenCode apps keep running), and reset/rotate
-  works per backend. New dependency-free crate crates/wazi-egress provides
-  proxy URL parsing/redaction, the loopback SOCKS5 bridge, Tor control
-  commands and WireGuard config validation.
-
-New in 0.6.2
-  Fixes the flickering and busy reconnect loop that could appear when
-  another OpenCode-based app was also installed. Wazi now looks only at
-  its own bundled engine registration instead of another app's shared
-  global service, so it stays connected to its bundled engine, shows no
-  version-mismatch popup, and settles down after launch.
-
-New in 0.6.1
-  Fixes wired Ethernet and home-router setups. Wazi now turns off WARP's
-  Trusted Networks auto-off (Ethernet/Wi-Fi) while routing or rotating
-  and restores it when Routing is turned off. Reset usage now keeps the
-  engine on the fresh WARP proxy address after a successful reset instead
-  of falling back to the home IP. Proxy environment handling ignores
-  ALL_PROXY and removes NO_PROXY=* wildcards while routing, and WARP
-  connect waits longer on slow home connections.
-
-New in 0.6.0
-  Reset usage now runs a built-in worker in Wazi Code.exe instead of a
-  long PowerShell script, sharing the Egress router's WARP and route code.
-  It verifies free usage with the bundled CLI on a throwaway profile
-  (two clear successes out of three tries), checks each new WARP address
-  really changed and still reports warp=on, and clears the saved free
-  sign-in only after verified success. Failed resets reconnect WARP,
-  keep the saved sign-in and always reopen Wazi Code; a small supervisor
-  reopens the app even if the worker itself dies. The Egress router now
-  watches its local proxy port every 8 seconds and shows Check when it
-  stops listening, instead of showing a stale On.
-
-New in 0.5.1
-  Reset usage and the Egress router are both available in this build. The
-  bundled engine now keeps its registration, settings and database under
-  the app profile's engine folder, separate from any OpenCode CLI you run
-  yourself. Reset usage clears the sign-in there and in the older shared
-  location. Egress router route checks use a built-in HTTP proxy probe with
-  curl fallbacks and report the concrete reason when a route fails.
-
-New in 0.5
-  A new session opens on a clean backdrop with the Wazi Code header, a wide
-  composer, starter buttons and quick tools for Task guides, Free models and
-  Connect provider. Wallpapers are removed. Compact starter buttons show
-  descriptions on hover. Chats use tighter spacing and the prompt editor
-  has larger text and more room. Entering a prompt still plays the launch
-  and timeline transition, including in CPU compatibility mode.
-
-  If a website asks for verification, take over manually. The agent pauses
-  on recognized traffic warnings. Avoid repeated attempts. A site can
-  still block access. For crashes, keep the error and time of occurrence.
-  Desktop logs are under %LOCALAPPDATA%\wazi-code\Logs.
-
-  To compile from source, extract the separate source ZIP or the one
-  under Source. See LOCAL-BUILD.txt, then launch Run-Wazi.cmd.
+Build from source
+  Extract the separate source ZIP (or download Wazi-Code-Rust-source.zip
+  from the release). See docs/local-build.md, then run Run-Wazi.cmd from the
+  source folder. Requires Git, Rust via rustup (MSVC), Visual Studio Build
+  Tools C++, Go 1.24.5+, Node.js 22+ and PowerShell.

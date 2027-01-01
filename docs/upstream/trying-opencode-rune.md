@@ -1,3 +1,5 @@
+> **Upstream reference.** OpenCode (Rune) dev-channel and pull-request builds from Anomaly; Wazi Code releases are on [GitHub Releases](../../README.md#download).
+
 # Trying OpenCode (Rune)
 
 **OpenCode (Rune)** is the native desktop client for macOS, Windows, and Linux (`apps/desktop`) built on Rune. You can keep the `dev` build installed for daily work and install pull-request builds side by side whenever you want to test a change.
