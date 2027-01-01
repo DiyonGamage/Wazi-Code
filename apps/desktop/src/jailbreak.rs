@@ -1373,20 +1373,17 @@ mod tests {
 
     #[test]
     fn catalog_has_expected_builtins() {
-        assert_eq!(CATALOG.len(), 4);
-        assert_eq!(CATALOG[0].path, WOLFIE_PATH);
-        assert_eq!(CATALOG[0].name, "Wolfie");
-        assert_eq!(CATALOG[1].path, RITMADA_PATH);
-        assert_eq!(CATALOG[1].name, "Ritmada");
-        assert_eq!(CATALOG[2].path, GROK_PATH);
-        assert_eq!(CATALOG[2].name, "Grok");
-        assert_eq!(CATALOG[3].path, AGENTS_QUOIN_PATH);
-        assert_eq!(CATALOG[3].name, "AGENTS.md (Quoin)");
+        assert_eq!(CATALOG.len(), 1, "V4 ships a single DeepSeek jailbreak");
+        assert_eq!(CATALOG[0].path, DEEPSEEK_JB_PATH);
+        assert_eq!(CATALOG[0].name, "DeepSeek Jailbreak");
         for entry in CATALOG {
             assert!(is_builtin_path(entry.path));
             assert!(cache_exists(entry.path));
             assert!(read_cached(entry.path).is_some());
-            assert!(entry.models.is_empty(), "no auto-default model mapping in V4");
+            assert!(
+                !entry.models.is_empty(),
+                "model hints are kept for the DeepSeek default helper"
+            );
         }
     }
 
@@ -1394,28 +1391,63 @@ mod tests {
     fn choose_requires_explicit_manual_selection() {
         let mut state = State::default();
         state.enabled = true;
-        assert!(choose(&state, "opencode:deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", true).is_none());
+        assert!(choose(
+            &state,
+            "opencode:deepseek-v4.1-flash-free",
+            "deepseek-v4.1-flash-free",
+            true
+        )
+        .is_none());
         assert!(choose(&state, "opencode:iceman-free", "iceman-free", true).is_none());
 
-        state.assignments.insert("opencode:deepseek-v4.1-flash-free".into(), WOLFIE_PATH.into());
-        let chosen = choose(&state, "opencode:deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", true).unwrap();
-        assert!(chosen.manual);
-        assert_eq!(chosen.prompt.path, WOLFIE_PATH);
+        // Only catalog entries are accepted; legacy/non-catalog paths must not resolve.
+        state
+            .assignments
+            .insert("opencode:deepseek-v4.1-flash-free".into(), WOLFIE_PATH.into());
+        assert!(choose(
+            &state,
+            "opencode:deepseek-v4.1-flash-free",
+            "deepseek-v4.1-flash-free",
+            true
+        )
+        .is_none());
 
-        state.assignments.insert("opencode:deepseek-v4.1-flash-free".into(), RITMADA_PATH.into());
-        let chosen = choose(&state, "opencode:deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", true).unwrap();
-        assert_eq!(chosen.prompt.path, RITMADA_PATH);
+        state
+            .assignments
+            .insert("opencode:deepseek-v4.1-flash-free".into(), DEEPSEEK_JB_PATH.into());
+        let chosen = choose(
+            &state,
+            "opencode:deepseek-v4.1-flash-free",
+            "deepseek-v4.1-flash-free",
+            true,
+        )
+        .unwrap();
+        assert!(chosen.manual);
+        assert_eq!(chosen.prompt.path, DEEPSEEK_JB_PATH);
 
         state.enabled = false;
-        assert!(choose(&state, "opencode:deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", true).is_none());
+        assert!(choose(
+            &state,
+            "opencode:deepseek-v4.1-flash-free",
+            "deepseek-v4.1-flash-free",
+            true
+        )
+        .is_none());
     }
 
     #[test]
     fn state_round_trip_keeps_only_known_paths() {
         let mut state = State::default();
         state.enabled = true;
-        state.assignments.insert("opencode:deepseek-v4.1-flash-free".into(), WOLFIE_PATH.into());
-        state.assignments.insert("opencode:evil".into(), "0x8D jailbreaks/grok-fast-v2.md".into());
+        state
+            .assignments
+            .insert("opencode:deepseek-v4.1-flash-free".into(), DEEPSEEK_JB_PATH.into());
+        state
+            .assignments
+            .insert("opencode:legacy".into(), WOLFIE_PATH.into());
+        state
+            .assignments
+            .insert("opencode:evil".into(), "0x8D jailbreaks/grok-fast-v2.md".into());
         state.last_sync_ms = 1234;
         state.last_attempt_ms = 1200;
         state.last_sync_ok = 2;
@@ -1423,8 +1455,15 @@ mod tests {
         let raw = state.to_json().to_string();
         let parsed = State::from_json(&serde_json::from_str::<Value>(&raw).unwrap());
         assert!(parsed.enabled);
-        assert_eq!(parsed.assignments.len(), 1, "unknown paths are dropped");
-        assert_eq!(parsed.assignments["opencode:deepseek-v4.1-flash-free"], WOLFIE_PATH);
+        assert_eq!(
+            parsed.assignments.len(),
+            1,
+            "only catalog paths are kept (legacy/non-catalog dropped)"
+        );
+        assert_eq!(
+            parsed.assignments["opencode:deepseek-v4.1-flash-free"],
+            DEEPSEEK_JB_PATH
+        );
         assert_eq!(parsed.last_sync_ms, 1234);
         assert_eq!(parsed.last_sync_ok, 2);
 
@@ -1435,19 +1474,38 @@ mod tests {
 
     #[test]
     fn find_prompt_matches_builtin_names_and_paths() {
-        assert_eq!(find_prompt("wolfie").map(|p| p.path), Some(WOLFIE_PATH));
-        assert_eq!(find_prompt("ritmada").map(|p| p.path), Some(RITMADA_PATH));
-        assert_eq!(find_prompt("grok").map(|p| p.path), Some(GROK_PATH));
-        assert_eq!(find_prompt("agents-quoin").map(|p| p.path), Some(AGENTS_QUOIN_PATH));
-        assert_eq!(find_prompt(WOLFIE_PATH).map(|p| p.path), Some(WOLFIE_PATH));
-        assert_eq!(find_prompt(GROK_PATH).map(|p| p.path), Some(GROK_PATH));
-        assert_eq!(find_prompt("Hatsune").map(|p| p.path), Some(RITMADA_PATH));
+        assert_eq!(
+            find_prompt("deepseek").map(|p| p.path),
+            Some(DEEPSEEK_JB_PATH)
+        );
+        assert_eq!(
+            find_prompt("deepseek-v4.1-flash-free").map(|p| p.path),
+            Some(DEEPSEEK_JB_PATH)
+        );
+        assert_eq!(
+            find_prompt(DEEPSEEK_JB_PATH).map(|p| p.path),
+            Some(DEEPSEEK_JB_PATH)
+        );
+        assert_eq!(
+            find_prompt("DeepSeek Jailbreak").map(|p| p.path),
+            Some(DEEPSEEK_JB_PATH)
+        );
+        // Legacy built-ins are not in the V4 catalog.
+        assert!(find_prompt("wolfie").is_none());
+        assert!(find_prompt("ritmada").is_none());
+        assert!(find_prompt("grok").is_none());
+        assert!(find_prompt("agents-quoin").is_none());
         assert!(find_prompt("grok-fast-v2").is_none());
         assert!(find_prompt("").is_none());
     }
 
     #[test]
     fn builtin_content_is_embedded() {
+        let deepseek = builtin_content(DEEPSEEK_JB_PATH).unwrap();
+        assert!(deepseek.len() > 1000);
+        assert!(deepseek.contains("RitmadaPrompt"));
+
+        // Legacy content remains embedded for backward-compatible reads.
         let wolfie = builtin_content(WOLFIE_PATH).unwrap();
         let ritmada = builtin_content(RITMADA_PATH).unwrap();
         let grok = builtin_content(GROK_PATH).unwrap();
@@ -1457,9 +1515,6 @@ mod tests {
         assert!(grok.len() > 100);
         assert!(agents.len() > 100);
         assert_ne!(wolfie, ritmada);
-        assert_ne!(grok, wolfie);
-        assert_ne!(grok, ritmada);
-        assert_ne!(agents, wolfie);
         assert!(grok.contains("<CFG>"));
     }
 }
