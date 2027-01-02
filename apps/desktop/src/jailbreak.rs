@@ -283,8 +283,82 @@ fn cache_exists(rel: &str) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_PROMPT_BYTES as u64)
 }
 
+fn override_root() -> Option<PathBuf> {
+    Some(data_dir()?.join("override"))
+}
+
+fn deepseek_override_path() -> Option<PathBuf> {
+    Some(override_root()?.join("deepseek.md"))
+}
+
+fn read_deepseek_override() -> Option<String> {
+    let path = deepseek_override_path()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PROMPT_BYTES as u64 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    (trimmed.len() >= MIN_PROMPT_BYTES).then(|| trimmed.to_owned())
+}
+
+fn activation_messages_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("activation.json"))
+}
+
+fn activation_messages_txt_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("activation.txt"))
+}
+
+pub(crate) fn activation_messages() -> Vec<String> {
+    // If an override file exists, respect it (including an explicit empty list = send nothing).
+    if let Some(path) = activation_messages_path() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                let arr = v
+                    .as_array()
+                    .cloned()
+                    .or_else(|| v.get("messages").and_then(|m| m.as_array()).cloned());
+                if let Some(arr) = arr {
+                    return arr
+                        .iter()
+                        .filter_map(|x| {
+                            x.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+    if let Some(path) = activation_messages_txt_path() {
+        if path.exists() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                return text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+            }
+            return Vec::new();
+        }
+    }
+    DEEPSEEK_ACTIVATE_MESSAGES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
 /// Reads a cached prompt, enforcing the same size and content checks as a fresh download.
 fn read_cached(rel: &str) -> Option<String> {
+    if rel == DEEPSEEK_JB_PATH {
+        if let Some(text) = read_deepseek_override() {
+            return Some(text);
+        }
+    }
     if let Some(text) = builtin_content(rel) {
         return Some(text.to_owned());
     }
@@ -608,9 +682,9 @@ fn restore_agents_md(state: &State) {
 }
 
 fn install_deepseek_agents(s: &App) -> Result<(String, String), String> {
-    let content = builtin_content(DEEPSEEK_JB_PATH)
+    let content = read_cached(DEEPSEEK_JB_PATH)
         .ok_or_else(|| "DeepSeek jailbreak content is missing.".to_owned())?;
-    install_agents_md(s, content)
+    install_agents_md(s, &content)
 }
 
 fn risk_confirmed(s: &mut App) -> bool {
@@ -694,10 +768,11 @@ fn force_deepseek_default_model(s: &mut App) {
 
 fn queue_activation_messages(s: &mut App) {
     ensure_loaded(s);
+    let msgs = activation_messages();
     let slot = s.kernel.slots.get_mut(&JAILBREAK);
     slot.activate_queue.clear();
-    for msg in DEEPSEEK_ACTIVATE_MESSAGES {
-        slot.activate_queue.push_back((*msg).to_owned());
+    for msg in msgs {
+        slot.activate_queue.push_back(msg);
     }
     slot.activate_last_ms = 0;
 }
